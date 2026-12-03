@@ -1,0 +1,27 @@
+# Build & Release outputs
+bin/
+obj/
+dist/
+*.exe
+*.zip
+clementine.ico
+
+# Bundled third-party engine binaries (downloaded/staged locally, never committed)
+engines/
+
+# Runtime user state & logs
+settings.json
+history.json
+clementine.log
+clementine.log.old
+portable.txt
+
+# IDE & OS files
+.vs/
+.vscode/
+*.user
+*.suo
+*.sln.docstates
+Thumbs.db
+Desktop.ini
+Clementine File Architecture Map.txt

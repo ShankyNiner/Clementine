@@ -1,0 +1,111 @@
+<Window x:Class="Clementine.PdfMergeEditorWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Clementine — Merge PDF Pages"
+        Width="860" Height="680"
+        MinWidth="420" MinHeight="360"
+        WindowStartupLocation="CenterScreen"
+        Topmost="True"
+        Background="#0F1116"
+        Foreground="#E8ECF2"
+        KeyDown="OnWindowKeyDown">
+    <Grid Margin="12">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="186"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <!-- Header -->
+        <DockPanel Grid.Row="0" Margin="0,0,0,8">
+            <TextBlock x:Name="StatusBadge"
+                       DockPanel.Dock="Right"
+                       VerticalAlignment="Center"
+                       Margin="8,0,0,0"
+                       FontFamily="Consolas"
+                       FontSize="11"
+                       Foreground="#FF8A2B"
+                       Text="Rendering previews..."/>
+            <StackPanel>
+                <TextBlock x:Name="HeaderTitleText" Text="PDF MERGE &amp; PAGE ORDER" FontFamily="Consolas" FontSize="14" FontWeight="Bold" Foreground="#40C4D6"/>
+                <TextBlock Text="Drag onto a center to swap, onto a line to insert, type a number, or omit pages."
+                           FontSize="11" Foreground="#94A0B2" TextTrimming="CharacterEllipsis" Margin="0,2,0,0"/>
+            </StackPanel>
+        </DockPanel>
+
+        <!-- Large Selected Page Preview (fills all remaining space) -->
+        <Border Grid.Row="1" Background="#161A23" BorderBrush="#282F3E" BorderThickness="1" CornerRadius="8" Padding="10" Margin="0,0,0,8">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="*"/>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+
+                <Image x:Name="LargePreviewImage"
+                       Grid.Row="0"
+                       Stretch="Uniform"
+                       HorizontalAlignment="Center"
+                       VerticalAlignment="Center"
+                       Margin="0,0,0,6"/>
+
+                <TextBlock x:Name="PreviewMetaText"
+                           Grid.Row="1"
+                           TextWrapping="Wrap"
+                           Margin="0,0,0,6"
+                           FontFamily="Consolas"
+                           FontSize="11.5"
+                           Foreground="#B8C0CC"/>
+
+                <WrapPanel Grid.Row="2"
+                           Orientation="Horizontal"
+                           HorizontalAlignment="Right">
+                    <Button x:Name="SplitHereBtn" Content="&#x2702; Split After Page" Visibility="Collapsed"
+                            Padding="8,4" Margin="0,2,6,0"
+                            Background="#2D2418" Foreground="#FF8A2B" BorderBrush="#6B4A1E"
+                            Click="OnToggleSplitAfterClick"/>
+                    <Button x:Name="SplitAllBtn" Content="Split All" Visibility="Collapsed"
+                            Padding="8,4" Margin="0,2,6,0"
+                            Background="#1C212C" Foreground="#B8C0CC" BorderBrush="#2D3445"
+                            Click="OnSplitAllClick"/>
+                    <Button x:Name="ClearSplitsBtn" Content="Clear Splits" Visibility="Collapsed"
+                            Padding="8,4" Margin="0,2,6,0"
+                            Background="#1C212C" Foreground="#B8C0CC" BorderBrush="#2D3445"
+                            Click="OnClearSplitsClick"/>
+                    <Button x:Name="ToggleOmitBtn" Content="Omit Page" Padding="8,4" Margin="0,2,6,0"
+                            Background="#2A1E26" Foreground="#F7B2BD" BorderBrush="#593240" Click="OnToggleSelectedOmitClick"/>
+                    <Button Content="&#x25C0; Move Left" Padding="8,4" Margin="0,2,6,0"
+                            Background="#1C212C" Foreground="#E8ECF2" BorderBrush="#2D3445" Click="OnMoveLeftClick"/>
+                    <Button Content="Move Right &#x25B6;" Padding="8,4" Margin="0,2,0,0"
+                            Background="#1C212C" Foreground="#E8ECF2" BorderBrush="#2D3445" Click="OnMoveRightClick"/>
+                </WrapPanel>
+            </Grid>
+        </Border>
+
+        <!-- Horizontal Page Tray with Real-Time Shifting + Insertion Lines -->
+        <Border Grid.Row="2" Background="#13161E" BorderBrush="#282F3E" BorderThickness="1" CornerRadius="8" Padding="6">
+            <ScrollViewer x:Name="TrayScroll" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
+                <Grid x:Name="TrayHost"
+                      Height="156"
+                      MouseMove="OnTrayMouseMove"
+                      MouseLeftButtonUp="OnTrayMouseUp"
+                      LostMouseCapture="OnTrayLostCapture">
+                    <Canvas x:Name="TrayCanvas" Height="156"/>
+                    <Canvas x:Name="TrayOverlayCanvas" Height="156" IsHitTestVisible="False"/>
+                    <Canvas x:Name="TrayGhostCanvas" Height="156" IsHitTestVisible="False"/>
+                </Grid>
+            </ScrollViewer>
+        </Border>
+
+        <!-- Footer -->
+        <DockPanel Grid.Row="3" Margin="0,10,0,0">
+            <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" HorizontalAlignment="Right">
+                <Button Content="Cancel" Padding="12,5" Margin="0,0,8,0" Background="#1C212C" Foreground="#E8ECF2" BorderBrush="#2D3445" Click="OnCancelClick"/>
+                <Button x:Name="MergeBtn" Content="Merge Included Pages" Padding="14,5" IsEnabled="False"
+                        Background="#40C4D6" Foreground="#0B0D12" FontWeight="Bold" BorderBrush="#40C4D6" Click="OnMergeClick"/>
+            </StackPanel>
+            <TextBlock x:Name="SummaryText" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" FontFamily="Consolas" FontSize="11.5" Foreground="#94A0B2"/>
+        </DockPanel>
+    </Grid>
+</Window>

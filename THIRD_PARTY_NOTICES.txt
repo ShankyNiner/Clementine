@@ -1,0 +1,39 @@
+CLEMENTINE — THIRD-PARTY SOFTWARE NOTICES AND LICENSES
+======================================================
+
+Clementine invokes the following standalone open-source engines and libraries.
+Each component remains subject to its respective license terms.
+
+1. FFmpeg & FFprobe
+   Website : https://ffmpeg.org/
+   License : LGPL v2.1+ or GPL v2+ / GPL v3+ (depending on build configuration)
+   Notice  : FFmpeg is a trademark of Fabrice Bellard. Source code corresponding
+             to the distributed binaries is available from the FFmpeg project.
+
+2. ImageMagick
+   Website : https://imagemagick.org/
+   License : Apache License 2.0 (ImageMagick License)
+
+3. Ghostscript
+   Website : https://www.ghostscript.com/
+   License : GNU Affero General Public License v3 (AGPL-3.0)
+
+4. QPDF
+   Website : https://qpdf.sourceforge.io/
+   License : Apache License 2.0
+
+5. 7-Zip
+   Website : https://www.7-zip.org/
+   License : GNU LGPL v2.1 (with unRAR restriction where applicable)
+
+6. Pandoc
+   Website : https://pandoc.org/
+   License : GNU General Public License v2+ (GPL-2.0-or-later)
+
+7. ExifTool (optional)
+   Website : https://exiftool.org/
+   License : Perl Artistic License / GNU GPL v1+
+
+8. ZXing.Net
+   Website : https://github.com/micjahn/ZXing.Net
+   License : Apache License 2.0

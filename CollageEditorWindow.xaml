@@ -1,0 +1,135 @@
+<Window x:Class="Clementine.CollageEditorWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Clementine — Collage Layout"
+        Width="880" Height="620"
+        MinWidth="660" MinHeight="460"
+        WindowStartupLocation="CenterScreen"
+        Topmost="True"
+        Background="#0F1116"
+        Foreground="#E8ECF2"
+        KeyDown="OnWindowKeyDown">
+    <Grid Margin="16">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <!-- Header & Layout Selector -->
+        <DockPanel Grid.Row="0" Margin="0,0,0,12">
+            <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center" Margin="12,0,0,0">
+                <TextBlock Text="Layout:" VerticalAlignment="Center" Margin="0,0,8,0" Foreground="#B8C0CC" FontSize="12"/>
+                <ComboBox x:Name="LayoutCombo" Width="170" SelectedIndex="0" SelectionChanged="OnLayoutChanged">
+                    <ComboBoxItem Content="Auto Grid (Balanced)" Tag="auto"/>
+                    <ComboBoxItem Content="Horizontal Strip" Tag="horizontal"/>
+                    <ComboBoxItem Content="Vertical Strip" Tag="vertical"/>
+                    <ComboBoxItem Content="2-Column Grid" Tag="cols2"/>
+                    <ComboBoxItem Content="3-Column Grid" Tag="cols3"/>
+                </ComboBox>
+            </StackPanel>
+
+            <StackPanel>
+                <TextBlock Text="COLLAGE PREVIEW &amp; ORDER" FontFamily="Consolas" FontSize="15" FontWeight="Bold" Foreground="#40C4D6"/>
+                <TextBlock x:Name="HintText"
+                           Text="Drag to swap or insert between tiles, or double-click / drag to the right tray to omit."
+                           FontSize="11.5" Foreground="#94A0B2" TextTrimming="CharacterEllipsis" Margin="0,2,0,0"/>
+            </StackPanel>
+        </DockPanel>
+
+        <!-- Workspace: Responsive Centered Preview + Responsive Right Omitted Tray + Full-Span Ghost Layer -->
+        <Border Grid.Row="1" Background="#161A23" BorderBrush="#282F3E" BorderThickness="1" CornerRadius="8" ClipToBounds="True">
+            <Grid x:Name="WorkspaceGrid"
+                  Background="Transparent"
+                  SizeChanged="OnWorkspaceSizeChanged"
+                  MouseMove="OnWorkspaceMouseMove"
+                  PreviewMouseLeftButtonUp="OnWorkspaceMouseUp"
+                  LostMouseCapture="OnWorkspaceLostCapture">
+
+                <!-- Full-width centered preview -->
+                <ScrollViewer x:Name="PreviewScroll"
+                              VerticalScrollBarVisibility="Auto"
+                              HorizontalScrollBarVisibility="Auto"
+                              Padding="12">
+                    <Border x:Name="CollageMatte"
+                            Background="#FFFFFF"
+                            CornerRadius="4"
+                            HorizontalAlignment="Center"
+                            VerticalAlignment="Center">
+                        <Grid x:Name="StageGrid">
+                            <Canvas x:Name="TileCanvas"/>
+                            <Canvas x:Name="OverlayCanvas" IsHitTestVisible="False" Visibility="Collapsed"/>
+                            <TextBlock x:Name="EmptyStageText"
+                                       Text="All images omitted.&#x0a;Double-click or drag from the right tray to restore."
+                                       Foreground="#7A8496"
+                                       FontSize="12"
+                                       TextAlignment="Center"
+                                       HorizontalAlignment="Center"
+                                       VerticalAlignment="Center"
+                                       Visibility="Collapsed"/>
+                        </Grid>
+                    </Border>
+                </ScrollViewer>
+
+                <!-- Floating Right-Hand Omitted Tray (scales with window so it never encroaches on preview) -->
+                <Grid x:Name="OmittedTrayContainer"
+                      Width="148"
+                      HorizontalAlignment="Right"
+                      Visibility="Collapsed">
+                    <Border x:Name="OmittedDropHighlight"
+                            Background="Transparent"
+                            Margin="1,18,0,18"
+                            CornerRadius="0,6,6,0"
+                            IsHitTestVisible="False"/>
+
+                    <Rectangle Width="1"
+                               HorizontalAlignment="Left"
+                               Margin="0,22,0,22"
+                               Fill="#323C52"
+                               IsHitTestVisible="False"/>
+
+                    <DockPanel Margin="8,22,8,22">
+                        <TextBlock x:Name="OmittedHeaderText"
+                                   DockPanel.Dock="Top"
+                                   Text="OMITTED"
+                                   FontFamily="Consolas"
+                                   FontSize="10"
+                                   FontWeight="Bold"
+                                   Foreground="#8A96AB"
+                                   HorizontalAlignment="Center"
+                                   Margin="0,0,0,8"/>
+
+                        <Grid>
+                            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                                <StackPanel x:Name="OmittedStack" HorizontalAlignment="Center"/>
+                            </ScrollViewer>
+
+                            <TextBlock x:Name="OmittedDropPrompt"
+                                       Text="Drop here&#x0a;to omit"
+                                       FontFamily="Consolas"
+                                       FontSize="10.5"
+                                       Foreground="#6C788E"
+                                       TextAlignment="Center"
+                                       HorizontalAlignment="Center"
+                                       VerticalAlignment="Center"
+                                       IsHitTestVisible="False"
+                                       Visibility="Collapsed"/>
+                        </Grid>
+                    </DockPanel>
+                </Grid>
+
+                <!-- Full-workspace floating ghost layer -->
+                <Canvas x:Name="GhostCanvas" IsHitTestVisible="False"/>
+            </Grid>
+        </Border>
+
+        <!-- Footer -->
+        <DockPanel Grid.Row="2" Margin="0,12,0,0">
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" DockPanel.Dock="Right">
+                <Button Content="Cancel" Padding="14,6" Margin="0,0,8,0" Background="#1C212C" Foreground="#E8ECF2" BorderBrush="#2D3445" Click="OnCancelClick"/>
+                <Button x:Name="BuildBtn" Content="Build Collage" Padding="16,6" Background="#40C4D6" Foreground="#0B0D12" FontWeight="Bold" BorderBrush="#40C4D6" Click="OnBuildClick"/>
+            </StackPanel>
+            <TextBlock x:Name="CountText" VerticalAlignment="Center" FontFamily="Consolas" FontSize="11.5" Foreground="#94A0B2"/>
+        </DockPanel>
+    </Grid>
+</Window>
