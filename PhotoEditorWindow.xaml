@@ -1,3 +1,33 @@
+<!--
+===============================================================================
+Clementine — Radial drag-and-drop media converter and creative studio
+Copyright (c) 2026 CARBERITE LLC
+Licensed under the GNU General Public License v3.0 (GPL-3.0-only). See LICENSE.
+
+WHAT THIS FILE DOES:
+PhotoEditorWindow.xaml is Clementine's built-in Photo Studio.
+
+The window is split into three clean rows:
+
+  1. Top Bar:
+	   Studio title, 4 mode tabs (Crop & Rotate, Adjust, Annotate, Redact),
+	   plus Undo and Redo buttons on the right.
+  2. Middle:
+       Left side is the interactive Photo Stage where your picture lives;
+	   right side is a 244px tool sidebar that swaps controls depending on
+	   which tab you clicked.
+  3. Bottom Bar:
+       Shows the filename and live output pixel dimensions on the left, and
+	   Cancel / Apply & Save buttons on the right.
+
+Inside ImageStage, 4 visual layers sit stacked on top of each other:
+
+  Layer 1 (Bottom): PreviewImage      — The photo itself (with color & redactions)
+  Layer 2:          AnnotationCanvas  — Your pen strokes, arrows, boxes, and text
+  Layer 3:          CropOverlayCanvas — The dimmed crop frame, thirds grid, & handles
+  Layer 4 (Top):    InlineTextCanvas  — The pop-up typing box when adding Text labels
+===============================================================================
+-->
 <Window x:Class="Clementine.PhotoEditorWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
@@ -16,8 +46,9 @@
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
-        <!-- Header & Mode Tabs -->
+        <!-- ROW 0: Header, Mode Tabs & Undo/Redo Buttons -->
         <DockPanel Grid.Row="0" Margin="0,0,0,10">
+            <!-- &#x21A9; and &#x21AA; are curved arrow icons for Undo and Redo -->
             <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center">
                 <Button x:Name="UndoBtn" Content="&#x21A9; Undo" Padding="9,4" Margin="0,0,6,0"
                         Background="#1C212C" Foreground="#B8C0CC" BorderBrush="#2D3445"
@@ -36,16 +67,17 @@
             </StackPanel>
         </DockPanel>
 
-        <!-- Main Workspace: Responsive Image Stage + Right Tool Panel -->
+        <!-- ROW 1: Main Workspace (Resizable Image Stage on the left + 244px Tool Panel on the right) -->
         <Grid Grid.Row="1">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*"/>
                 <ColumnDefinition Width="244"/>
             </Grid.ColumnDefinitions>
 
-            <!-- Interactive Stage -->
+            <!-- Left Column: Interactive Photo Stage -->
             <Border Grid.Column="0" Background="#161A23" BorderBrush="#282F3E" BorderThickness="1" CornerRadius="8" Margin="0,0,12,0" ClipToBounds="True">
                 <Grid x:Name="StageContainer" SizeChanged="OnStageContainerSizeChanged">
+                    <!-- Shown briefly while decoding big photos or converting HEIC/WebP via ImageMagick -->
                     <TextBlock x:Name="LoadingText"
                                Text="Loading image..."
                                FontFamily="Consolas"
@@ -54,7 +86,10 @@
                                HorizontalAlignment="Center"
                                VerticalAlignment="Center"/>
 
-                    <!-- Sized dynamically to match exact rendered image dimensions -->
+                    <!--
+                    ImageStage is sized in C# to match the exact aspect ratio of the photo so that
+                    mouse position (0..Width, 0..Height) maps 1-to-1 onto the picture's pixels!
+                    -->
                     <Grid x:Name="ImageStage"
                           HorizontalAlignment="Center"
                           VerticalAlignment="Center"
@@ -65,6 +100,7 @@
                           MouseLeftButtonUp="OnStageMouseUp"
                           LostMouseCapture="OnStageLostCapture">
                         <Image x:Name="PreviewImage" Stretch="Fill" RenderOptions.BitmapScalingMode="HighQuality"/>
+                        <!-- IsHitTestVisible="False" lets mouse drags pass cleanly to ImageStage -->
                         <Canvas x:Name="AnnotationCanvas" IsHitTestVisible="False"/>
                         <Canvas x:Name="CropOverlayCanvas" IsHitTestVisible="False"/>
                         <Canvas x:Name="InlineTextCanvas"/>
@@ -72,12 +108,12 @@
                 </Grid>
             </Border>
 
-            <!-- Context-Sensitive Tool Inspector -->
+            <!-- Right Column: Context-Sensitive Tool Inspector (only 1 of the 4 panels shows at a time) -->
             <Border Grid.Column="1" Background="#13161E" BorderBrush="#282F3E" BorderThickness="1" CornerRadius="8" Padding="12">
                 <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                     <StackPanel>
 
-                        <!-- CROP & ROTATE PANEL -->
+                        <!-- PANEL 1: CROP & ROTATE -->
                         <StackPanel x:Name="CropPanel">
                             <TextBlock Text="CROP &amp; ORIENTATION" FontFamily="Consolas" FontSize="11.5" FontWeight="Bold" Foreground="#40C4D6" Margin="0,0,0,8"/>
                             <TextBlock Text="Drag handles to resize, drag inside to move, or drag outside to start a new crop."
@@ -101,6 +137,7 @@
                                 <Button Content="&#x21C5; Flip V" Margin="4,0,0,0" Padding="6,5" Background="#1C212C" Foreground="#E8ECF2" BorderBrush="#2D3445" Click="OnFlipVClick"/>
                             </UniformGrid>
 
+                            <!-- Live readout of the final full-resolution output pixel size (e.g. "1920 x 1080 px") -->
                             <Border Background="#181D28" CornerRadius="6" Padding="8" Margin="0,6,0,10">
                                 <TextBlock x:Name="CropDimsText" FontFamily="Consolas" FontSize="11" Foreground="#9ECE6A" Text="Output: —"/>
                             </Border>
@@ -108,7 +145,7 @@
                             <Button Content="Reset Crop" Padding="8,5" Background="#1C212C" Foreground="#B8C0CC" BorderBrush="#2D3445" Click="OnResetCropClick"/>
                         </StackPanel>
 
-                        <!-- ADJUST PANEL -->
+                        <!-- PANEL 2: COLOR & TONE ADJUSTMENTS -->
                         <StackPanel x:Name="AdjustPanel" Visibility="Collapsed">
                             <TextBlock Text="COLOR &amp; TONE" FontFamily="Consolas" FontSize="11.5" FontWeight="Bold" Foreground="#40C4D6" Margin="0,0,0,10"/>
 
@@ -147,7 +184,7 @@
                             <Button Content="Reset Adjustments" Padding="8,5" Background="#1C212C" Foreground="#B8C0CC" BorderBrush="#2D3445" Click="OnResetAdjustClick"/>
                         </StackPanel>
 
-                        <!-- ANNOTATE PANEL -->
+                        <!-- PANEL 3: ANNOTATE (Pen, Arrow, Box, Text) -->
                         <StackPanel x:Name="AnnotatePanel" Visibility="Collapsed">
                             <TextBlock Text="ANNOTATE" FontFamily="Consolas" FontSize="11.5" FontWeight="Bold" Foreground="#40C4D6" Margin="0,0,0,8"/>
                             <TextBlock Text="Draw directly on the image. For Text, click a spot, type, and press Enter."
@@ -161,6 +198,7 @@
                             </UniformGrid>
 
                             <TextBlock Text="Color" FontSize="11.5" Foreground="#C8D0DC" Margin="0,0,0,6"/>
+                            <!-- C# fills this WrapPanel with clickable color square swatches -->
                             <WrapPanel x:Name="ColorSwatches" Margin="0,0,0,12"/>
 
                             <DockPanel Margin="0,0,0,2">
@@ -172,7 +210,7 @@
                             <Button Content="Clear All Annotations" Padding="8,5" Background="#2A1E26" Foreground="#F7B2BD" BorderBrush="#593240" Click="OnClearAnnotationsClick"/>
                         </StackPanel>
 
-                        <!-- REDACT PANEL -->
+                        <!-- PANEL 4: PERMANENT REDACTION (Blackout, Pixelate, Heavy Blur) -->
                         <StackPanel x:Name="RedactPanel" Visibility="Collapsed">
                             <TextBlock Text="PERMANENT REDACTION" FontFamily="Consolas" FontSize="11.5" FontWeight="Bold" Foreground="#FF8A2B" Margin="0,0,0,8"/>
                             <TextBlock Text="Drag rectangles over sensitive areas. Redactions are permanently baked into the output pixels."
@@ -198,7 +236,7 @@
             </Border>
         </Grid>
 
-        <!-- Footer -->
+        <!-- ROW 2: Footer Status & Save/Cancel Buttons -->
         <DockPanel Grid.Row="2" Margin="0,12,0,0">
             <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" HorizontalAlignment="Right">
                 <Button Content="Cancel" Padding="14,6" Margin="0,0,8,0" Background="#1C212C" Foreground="#E8ECF2" BorderBrush="#2D3445" Click="OnCancelClick"/>

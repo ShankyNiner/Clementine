@@ -1,3 +1,25 @@
+<!--
+===============================================================================
+Clementine — Radial drag-and-drop media converter and creative studio
+Copyright (c) 2026 CARBERITE LLC
+Licensed under the GNU General Public License v3.0 (GPL-3.0-only). See LICENSE.
+
+WHAT THIS FILE DOES:
+ProgressWindow.xaml is the notification pill that slides
+into the bottom-right corner of your monitor while Clementine converts a file.
+
+UX functions built in to this file:
+
+  - ShowActivated="False" + ShowInTaskbar="False":
+      Pops up quietly without stealing keyboard focus from whatever app you're using.
+  - MouseEnter / MouseLeave:
+      Hovering your mouse over the finished pill pauses the 4-second auto-dismiss
+      countdown so you never have to chase a disappearing "Open" button.
+  - SizeChanged:
+      If the pill grows slightly when finished buttons appear, it automatically
+      re-pins itself snugly to the bottom-right corner above your taskbar.
+===============================================================================
+-->
 <Window x:Class="Clementine.ProgressWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
@@ -12,6 +34,8 @@
         MouseEnter="OnToastMouseEnter"
         MouseLeave="OnToastMouseLeave"
         SizeChanged="OnToastSizeChanged">
+
+    <!-- Dark semi-transparent card with Clementine orange border and soft shadow -->
     <Border Background="#F414171F"
             BorderBrush="#FF8A2B"
             BorderThickness="1.5"
@@ -22,6 +46,7 @@
             <DropShadowEffect Color="Black" Opacity="0.45" BlurRadius="14" ShadowDepth="3"/>
         </Border.Effect>
         <StackPanel>
+            <!-- Top Row: Action title on the left (e.g. "CONVERT -> MP4" or "DONE"), file counter on the right -->
             <DockPanel Margin="0,0,0,6">
                 <TextBlock x:Name="TitleText"
                            Text="CLEMENTINE"
@@ -37,6 +62,7 @@
                            Foreground="#9AA4B5"/>
             </DockPanel>
 
+            <!-- Live status line (e.g. current filename, "Exporting...", or final summary). Long names end with "..." -->
             <TextBlock x:Name="DetailText"
                        Text="Working..."
                        FontSize="12"
@@ -44,6 +70,7 @@
                        TextTrimming="CharacterEllipsis"
                        Margin="0,0,0,8"/>
 
+            <!-- Slim 6px progress bar (sweeps continuously when unknown, or fills 0% -> 100% when known) -->
             <ProgressBar x:Name="JobBar"
                          Height="6"
                          Minimum="0"
@@ -53,7 +80,9 @@
                          BorderThickness="0"
                          Margin="0,0,0,10"/>
 
+            <!-- Bottom Row: Quick output actions (hidden while working) + right-side Cancel/Close button -->
             <DockPanel>
+                <!-- Appears once the job succeeds so you can jump straight to your new file or Batch folder -->
                 <StackPanel x:Name="CompleteActionsPanel"
                             Orientation="Horizontal"
                             Visibility="Collapsed">
@@ -89,6 +118,7 @@
                             Click="OnCopyPathClick"/>
                 </StackPanel>
 
+                <!-- Reads "Cancel" while running, switches to "Close" on success or "Dismiss" on error -->
                 <Button x:Name="ActionBtn"
                         Content="Cancel"
                         DockPanel.Dock="Right"

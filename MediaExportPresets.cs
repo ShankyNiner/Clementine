@@ -1,33 +1,64 @@
+// =============================================================================
+// Clementine — Radial drag-and-drop media converter and creative studio
+// Copyright (c) 2026 CARBERITE LLC
+// Licensed under the GNU General Public License v3.0 (GPL-3.0-only). See LICENSE.
+//
+// WHAT THIS FILE DOES:
+// MediaExportPresets.cs holds file-type & encoder options for Video Studio and 
+// Audio Studio exports.
+// 
+// Video and audio files have TWO parts:
+//
+//   1. The "Container" (the box — like .mp4, .mov, .mkv, or .webm)
+//   2. The "Codec" (the language packed inside the box — like H.264, ProRes, AAC,
+//      MP3, or FLAC).
+//
+// Since not every audio codec fits inside every video box (for example: MP4 is
+// incompatible with raw uncompressed WAV/PCM audio, and WebM only works with Opus
+// or Vorbis). This file stores tested FFmpeg flag combos AND compatibility rules
+// so users can pick friendly labels like "MP4 — H.264 (Universal)" without needing
+// to memorize cryptic FFmpeg commands.
+// =============================================================================
+
 using System;
 using System.Collections.Generic;
 using System.Linq;
 
 namespace Clementine;
 
+/// <summary>The 6 video export choices offered in Video Studio.</summary>
 public enum VideoExportPresetId
 {
-    FastCopy,
-    Mp4H264,
-    Mp4Hevc,
-    MovProRes,
-    WebmVp9,
-    MkvH264
+    FastCopy,  // Stream-copies video without re-encoding (instant & zero quality loss)
+    Mp4H264,   // Plays on virtually every phone, TV, browser, and computer
+    Mp4Hevc,   // Smaller file size (H.265) for modern devices
+    MovProRes, // Huge, buttery-smooth editing master format (Apple ProRes 422)
+    WebmVp9,   // Open web video format (VP9)
+    MkvH264    // High-quality archival Matroska container
 }
 
+/// <summary>The 10 audio encoder choices offered across Audio Studio and Video Studio.</summary>
 public enum AudioEncoderId
 {
-    Auto,
-    Aac192,
-    Aac320,
-    Mp3_320,
-    Mp3_192,
-    Pcm16,
-    Flac,
-    Opus128,
-    VorbisQ5,
-    Aiff16
+    Auto,     // Keep original audio (or auto-pick the best match for the chosen container)
+    Aac192,   // Universal AAC at 192 kbps
+    Aac320,   // High-bitrate AAC at 320 kbps
+    Mp3_320,  // Maximum-quality MP3
+    Mp3_192,  // Standard MP3
+    Pcm16,    // Uncompressed 16-bit WAV studio audio
+    Flac,     // Lossless compressed audio (zero quality loss, smaller than WAV)
+    Opus128,  // Crisp modern web/voice codec
+    VorbisQ5, // Classic open-source OGG Vorbis
+    Aiff16    // Uncompressed 16-bit Apple/Studio AIFF audio
 }
 
+/// <summary>
+/// One complete video export recipe.
+///   - FixedExtension:      Output file extension (null for FastCopy, which keeps the original extension).
+///   - DefaultAudioEncoder: Best matching audio codec automatically paired with this video preset.
+///   - VideoArgs:           The exact FFmpeg flags (codec, quality CRF, pixel format).
+///   - UseFastStart:        If true, moves MP4 metadata to the front ("+faststart") so web videos play instantly.
+/// </summary>
 public sealed record VideoExportPreset(
     VideoExportPresetId Id,
     string Label,
@@ -36,6 +67,9 @@ public sealed record VideoExportPreset(
     string[] VideoArgs,
     bool UseFastStart);
 
+/// <summary>
+/// One complete audio export recipe, along with which video containers accept it.
+/// </summary>
 public sealed record AudioExportPreset(
     AudioEncoderId Id,
     string AudioStudioLabel,
@@ -46,6 +80,14 @@ public sealed record AudioExportPreset(
 
 public static class MediaExportPresets
 {
+    // -------------------------------------------------------------------------
+    // VIDEO RECIPES
+    // Quick FFmpeg jargon decoder:
+    //   -c:v        = Video codec (e.g. libx264 = H.264, libx265 = H.265/HEVC)
+    //   -crf        = Constant Rate Factor (visual quality: lower number = sharper & larger)
+    //   -pix_fmt    = Color format (yuv420p ensures QuickTime, phones, and browsers can play it)
+    //   -tag:v hvc1 = Tells Apple/QuickTime devices "Yes, you know how to play this HEVC file!"
+    // -------------------------------------------------------------------------
     public static readonly IReadOnlyList<VideoExportPreset> VideoPresets =
     [
         new(VideoExportPresetId.FastCopy,  "Fast Copy (Lossless Video)", null,   AudioEncoderId.Auto,   [], false),
@@ -56,6 +98,13 @@ public static class MediaExportPresets
         new(VideoExportPresetId.MkvH264,   "MKV — H.264 (Archival)",     "mkv",  AudioEncoderId.Flac,   ["-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p"], false)
     ];
 
+    // -------------------------------------------------------------------------
+    // AUDIO RECIPES
+    // Quick FFmpeg jargon decoder:
+    //   -c:a = Audio codec (aac, libmp3lame, pcm_s16le, flac, libopus, etc.)
+    //   -b:a = Audio bitrate (e.g. 192k or 320k kilobits per second)
+    //   -q:a = Variable quality level (used by OGG Vorbis)
+    // -------------------------------------------------------------------------
     public static readonly IReadOnlyList<AudioExportPreset> AudioPresets =
     [
         new(AudioEncoderId.Auto,     "Same as Source (Fast Copy)",    "Auto (Recommended)",   "",     [],                                     ["mp4", "mov", "mkv", "webm"]),
@@ -70,12 +119,18 @@ public static class MediaExportPresets
         new(AudioEncoderId.Aiff16,   "AIFF — PCM 16-bit (Studio)",    "PCM 16-bit (AIFF)",    "aiff", ["-c:a", "pcm_s16be"],                  [])
     ];
 
+    /// <summary>Looks up a video recipe by ID (falls back safely to FastCopy if not found).</summary>
     public static VideoExportPreset GetVideoPreset(VideoExportPresetId id) =>
         VideoPresets.FirstOrDefault(p => p.Id == id) ?? VideoPresets[0];
 
+    /// <summary>Looks up an audio recipe by ID (falls back safely to Auto if not found).</summary>
     public static AudioExportPreset GetAudioPreset(AudioEncoderId id) =>
         AudioPresets.FirstOrDefault(p => p.Id == id) ?? AudioPresets[0];
 
+    /// <summary>
+    /// Filters the audio dropdown in Video Studio so you only see audio codecs that
+    /// actually fit inside your chosen video format (for example, hiding AAC when exporting WebM).
+    /// </summary>
     public static IReadOnlyList<AudioExportPreset> GetCompatibleAudioPresetsForVideo(string targetContainerExt)
     {
         string ext = string.IsNullOrWhiteSpace(targetContainerExt) ? "mp4" : targetContainerExt.ToLowerInvariant();
@@ -87,6 +142,10 @@ public static class MediaExportPresets
             .ToList();
     }
 
+    /// <summary>
+    /// Checks if an audio codec (like raw PCM from a camera MOV or Vorbis/Opus from WebM)
+    /// is forbidden inside a standard MP4 file—telling VideoEditEngine to re-encode audio to AAC instead of crashing.
+    /// </summary>
     public static bool IsMp4IncompatibleAudio(string? codecName)
     {
         if (string.IsNullOrWhiteSpace(codecName)) return false;
@@ -96,6 +155,7 @@ public static class MediaExportPresets
             || c is "twos" or "sowt" or "ipcm" or "alaw" or "mulaw" or "vorbis" or "opus" or "dts";
     }
 
+    /// <summary>Picks sensible default FFmpeg audio flags just from a file extension like "mp3" or "wav".</summary>
     public static string[] GetAudioCodecArgsForExtension(string ext) => ext.ToLowerInvariant() switch
     {
         "mp3"          => ["-c:a", "libmp3lame", "-b:a", "192k"],
@@ -108,6 +168,10 @@ public static class MediaExportPresets
         _              => ["-c:a", "aac", "-b:a", "192k"]
     };
 
+    /// <summary>
+    /// Returns the exact FFmpeg audio encoder flags for a chosen AudioEncoderId,
+    /// falling back to the extension's default codec when "Auto" is selected.
+    /// </summary>
     public static string[] GetAudioEncoderArgs(AudioEncoderId encoderId, string fallbackExt)
     {
         if (encoderId == AudioEncoderId.Auto)

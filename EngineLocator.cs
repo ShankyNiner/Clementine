@@ -1,3 +1,30 @@
+// =============================================================================
+// Clementine — Radial drag-and-drop media converter and creative studio
+// Copyright (c) 2026 CARBERITE LLC
+// Licensed under the GNU General Public License v3.0 (GPL-3.0-only). See LICENSE.
+//
+// WHAT THIS FILE DOES:
+// EngineLocator.cs is Clementine's "tool-finder".
+//
+// Clementine does its heavy lifting with 8 specialized command-line helper
+// programs: 
+//
+//   1. FFmpeg    2. ImageMagick   3. QPDF       4. Pandoc
+//   5. FFprobe   6. Ghostscript   7. ExifTool   8. 7-Zip
+//
+// Whenever Clementine needs one of these tools, this file checks two places
+// in order:
+//
+//   1. First: 
+//   	  Clementine's own bundled "engines\" folder right next to the app.
+//   2. Second (backup):
+//		  Windows' system PATH (in case the user already installed their own
+//        copy of the tool elsewhere on their PC).
+//
+// It also runs quick health checks for the System & Diagnostics tab by asking
+// every tool for its version number all at once.
+// =============================================================================
+
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -8,28 +35,35 @@ using System.Threading.Tasks;
 
 namespace Clementine;
 
+/// <summary>
+/// The 8 helper command-line programs ("engines") Clementine knows how to find and run.
+/// </summary>
 public enum EngineKind
 {
-    Ffmpeg,
-    Ffprobe,
-    ImageMagick,
-    Qpdf,
-    Ghostscript,
-    ExifTool,
-    Pandoc,
-    SevenZip
+    Ffmpeg,      // Converts, trims, crops, compresses, and normalizes video & audio
+    Ffprobe,     // Peeks inside video/audio files to read duration, resolution, and codecs
+    ImageMagick, // Converts, compresses, crops, annotates, and builds photo collages
+    Qpdf,        // Merges, splits, and reorganizes PDF pages losslessly
+    Ghostscript, // Renders PDF pages to images and shrinks/compresses PDF file sizes
+    ExifTool,    // Reads, edits, and scrubs hidden metadata (GPS, camera info, author tags)
+    Pandoc,      // Converts documents like Markdown, DOCX, RTF, and TXT
+    SevenZip     // Packs and extracts ZIP, 7z, RAR, TAR, and TAR.GZ archives
 }
 
+/// <summary>
+/// A small health-check report card for one engine, shown in the Diagnostics tab.
+/// </summary>
 public sealed record EngineDiagnosticInfo(
-    string Label,
-    EngineKind Kind,
-    bool IsAvailable,
-    string Source,
-    string? Path,
-    string Version);
+    string Label,      // Friendly display name (e.g. "FFmpeg", "7-Zip")
+    EngineKind Kind,   // Which engine enum this report describes
+    bool IsAvailable,  // True if found on disk, false if missing
+    string Source,     // Where we found it: "Bundled", "PATH", or "Missing"
+    string? Path,      // Exact file path to the .exe (or null if missing)
+    string Version);   // First line of the tool's version text (e.g. "ffmpeg version 7.1...")
 
 public static class EngineLocator
 {
+    // Expected subfolders inside Clementine's own "engines\" directory
     private static readonly Dictionary<EngineKind, string[]> Candidates = new()
     {
         [EngineKind.Ffmpeg]      = [@"ffmpeg\ffmpeg.exe"],
@@ -42,6 +76,7 @@ public static class EngineLocator
         [EngineKind.SevenZip]    = [@"7zip\7z.exe", @"7zip\7za.exe"]
     };
 
+    // File names to look for in Windows' global PATH folders if a bundled copy isn't found
     private static readonly Dictionary<EngineKind, string[]> PathFallbackNames = new()
     {
         [EngineKind.Ffmpeg]      = ["ffmpeg.exe"],
@@ -54,10 +89,16 @@ public static class EngineLocator
         [EngineKind.SevenZip]    = ["7z.exe", "7za.exe"]
     };
 
+    /// <summary>Shortcut that returns just the .exe path for an engine (or null if missing).</summary>
     public static string? Find(EngineKind kind) => FindWithSource(kind).Path;
 
+    /// <summary>
+    /// Searches for an engine's .exe and tells you BOTH where it is and how it was found
+    /// ("Bundled", "PATH", or "Missing").
+    /// </summary>
     public static (string? Path, string Source) FindWithSource(EngineKind kind)
     {
+        // Step 1: Always prefer our own self-contained copy inside Clementine's "engines\" folder
         var enginesRoot = Path.Combine(AppContext.BaseDirectory, "engines");
         if (Candidates.TryGetValue(kind, out var rels))
         {
@@ -68,6 +109,7 @@ public static class EngineLocator
             }
         }
 
+        // Step 2: If not bundled, walk through every folder listed in Windows' PATH environment variable
         var pathEnv = Environment.GetEnvironmentVariable("PATH");
         if (!string.IsNullOrWhiteSpace(pathEnv) && PathFallbackNames.TryGetValue(kind, out var names))
         {
@@ -88,6 +130,10 @@ public static class EngineLocator
         return (null, "Missing");
     }
 
+    /// <summary>
+    /// Like Find(), but throws a clear, helpful error message right away if the engine is missing
+    /// so the user knows exactly what to install or re-fetch.
+    /// </summary>
     public static string Require(EngineKind kind, string friendlyName)
     {
         return Find(kind)
@@ -95,6 +141,9 @@ public static class EngineLocator
                 $"{friendlyName} is not installed in engines\\. Run fetch-engines.ps1 or reinstall Clementine.");
     }
 
+    /// <summary>
+    /// Builds a compact one-line checklist like "[OK] ffmpeg   [OK] magick   [--] pandoc".
+    /// </summary>
     public static string BuildStatusSummary()
     {
         var items = new (string Label, EngineKind Kind)[]
@@ -117,6 +166,10 @@ public static class EngineLocator
         return string.Join("   ", parts);
     }
 
+    /// <summary>
+    /// Checks all 8 engines AT THE SAME TIME ("Task.WhenAll") so the Diagnostics tab
+    /// loads in a fraction of a second instead of waiting for each engine one by one.
+    /// </summary>
     public static async Task<IReadOnlyList<EngineDiagnosticInfo>> ProbeAllAsync(CancellationToken ct)
     {
         var targets = new (string Label, EngineKind Kind, string[] VersionArgs)[]
@@ -135,6 +188,10 @@ public static class EngineLocator
         return await Task.WhenAll(tasks);
     }
 
+    /// <summary>
+    /// Quietly runs a single engine with its "--version" flag (hidden, no black console window!),
+    /// grabs the very first line of text it prints, and gives up safely after 2.5 seconds if it hangs.
+    /// </summary>
     private static async Task<EngineDiagnosticInfo> ProbeSingleAsync(
         string label,
         EngineKind kind,
@@ -147,6 +204,7 @@ public static class EngineLocator
 
         try
         {
+            // Link our 2.5-second safety stopwatch to the caller's cancel token
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeoutCts.CancelAfter(2500);
 
@@ -154,9 +212,9 @@ public static class EngineLocator
             {
                 FileName = exePath,
                 UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
+                CreateNoWindow = true,         // Never flash a black Command Prompt box on screen
+                RedirectStandardOutput = true, // Capture normal text output
+                RedirectStandardError = true   // Capture error text output (some tools print versions here!)
             };
             foreach (var a in versionArgs) psi.ArgumentList.Add(a);
 
@@ -174,6 +232,7 @@ public static class EngineLocator
                 .Select(l => l.Trim())
                 .FirstOrDefault(l => !string.IsNullOrWhiteSpace(l)) ?? "Detected";
 
+            // Trim extra-long version banners with "..." so the Diagnostics box stays neat
             if (firstLine.Length > 72) firstLine = firstLine[..69] + "...";
             return new EngineDiagnosticInfo(label, kind, true, source, exePath, firstLine);
         }

@@ -1,3 +1,25 @@
+<!--
+===============================================================================
+Clementine — Radial drag-and-drop media converter and creative studio
+Copyright (c) 2026 CARBERITE LLC
+Licensed under the GNU General Public License v3.0 (GPL-3.0-only). See LICENSE.
+
+WHAT THIS FILE DOES:
+WheelWindow.xaml is an invisible floating glass tray that holds Clementine's
+radial slice-wheel.
+
+UX features used here:
+
+  - WindowStyle="None" + AllowsTransparency="True" + Background="Transparent":
+      Removes the normal rectangular Windows title bar so only our round wheel floats on screen.
+  - Topmost="True":
+      Keeps the wheel floating ABOVE File Explorer and every other window.
+  - ShowInTaskbar="False" + ShowActivated="False":
+      Prevents the wheel from popping up on your taskbar or stealing focus while you drag.
+  - AllowDrop="True" + DragEnter/DragOver/DragLeave/Drop:
+      Tells Windows this window can catch files you drop onto it.
+===============================================================================
+-->
 <Window x:Class="Clementine.WheelWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
@@ -14,11 +36,26 @@
         DragOver="OnDragOver"
         DragLeave="OnDragLeave"
         Drop="OnDrop">
-    <!-- #01000000 keeps the full circular hit-area active for OLE DragEnter/Drop -->
+
+    <!--
+    WHY "#01000000" INSTEAD OF "Transparent"?
+    In WPF, a 100% transparent pixel lets mouse drags fall straight through to the desktop behind it!
+    "#01000000" is 0.4% black (totally invisible to human eyes, yet "solid" to Windows),
+    so the entire 340x340 circle reliably catches your drag-and-drop everywhere.
+    -->
     <Grid x:Name="RootGrid" Background="#01000000" Width="340" Height="340">
+
+        <!--
+        Blank drawing board where WheelWindow.xaml.cs paints all the donut-shaped pizza slices
+        and labels using math. "IsHitTestVisible=False" lets RootGrid handle all drag math cleanly.
+        -->
         <Canvas x:Name="WheelCanvas" Width="340" Height="340" IsHitTestVisible="False"/>
 
-        <!-- Center Hub -->
+        <!--
+        Center Hub (the dark circle in the middle of the donut).
+        CornerRadius="48" on a 96x96 box turns a square into a perfect circle!
+        Dropping a file right here in the middle safely cancels the wheel.
+        -->
         <Border x:Name="CenterHub"
                 Width="96" Height="96"
                 CornerRadius="48"
@@ -29,6 +66,7 @@
                 VerticalAlignment="Center"
                 IsHitTestVisible="False">
             <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
+                <!-- Displays "CONVERT", "TOOLS", or the name of the slice you're hovering over -->
                 <TextBlock x:Name="HubTitle"
                            Text="CONVERT"
                            Foreground="#FF8A2B"
@@ -36,6 +74,7 @@
                            FontWeight="Bold"
                            FontSize="12"
                            HorizontalAlignment="Center"/>
+                <!-- Displays short helper hints like "Drop on slice", "Release to run", or "Cancel (center)" -->
                 <TextBlock x:Name="HubSub"
                            Text="Drop on slice"
                            Foreground="#B8C0CC"

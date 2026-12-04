@@ -1,4 +1,32 @@
-﻿using System;
+﻿// =============================================================================
+// Clementine — Radial drag-and-drop media converter and creative studio
+// Copyright (c) 2026 CARBERITE LLC
+// Licensed under the GNU General Public License v3.0 (GPL-3.0-only). See LICENSE.
+//
+// WHAT THIS FILE DOES:
+// CollageEditorWindow.xaml.cs manages the UX of the Collage Editor Window.
+//
+// It makes arranging photos feel physical and smooth using four methods:
+//
+//   1. Responsive Sizing: 
+//		  Automatically shrinks or grows the square tiles and right-hand Omitted
+//		  Tray whenever you resize the window so the collage stays centered and
+//		  never encroaches upon the Omitted tray.
+//   2. Smart Drop Zones (Swap vs. Insert vs. Omit):
+//        - Hover near the CENTER of a tile -> "SWAP" trades places with it.
+//        - Hover near the EDGE/GAP between tiles -> "INSERT" parts the
+//          neighboring tiles like theater curtains to make room.
+//        - Drag into the right tray (or double-click) -> "OMIT" parks the photo
+//          safely on the bench, remembering its original spot if you restore it.
+//   3. Hover Dwell Timer (160ms):
+//		  Waits a tiny fraction of a second before animating tiles out of the way
+//		  so passing across the grid never causes jittery chaos.
+//   4. Thumbnail Caching:
+//		  Loads 300px preview thumbnails once into memory so rebuilding the
+//		  layout is instantaneous.
+// =============================================================================
+
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -15,19 +43,25 @@ using Path = System.IO.Path;
 
 namespace Clementine;
 
+/// <summary>The final answer returned when the user clicks "Build Collage": ordered photo paths + grid layout ID.</summary>
 public sealed record CollageResult(string[] OrderedFiles, string Layout);
 
 public partial class CollageEditorWindow : Window
 {
+    /// <summary>Tracks whether a drag started from the main Collage Grid or from the right-hand Omitted Tray.</summary>
     private enum DragOrigin { None, Grid, Omitted }
+
+    /// <summary>What will happen if the user lets go of the mouse right now.</summary>
     private enum DropMode { None, Swap, Insert, Omit }
 
+    /// <summary>Represents one photo, along with its remembered slot so double-clicking to restore puts it back neatly.</summary>
     private sealed class CollageItem
     {
         public required string FilePath { get; init; }
         public int OriginalIndex { get; set; }
     }
 
+    /// <summary>Links a CollageItem to its drawn WPF Border and its animated (X, Y) TranslateTransform.</summary>
     private sealed class TileVisual
     {
         public required CollageItem Item { get; init; }
@@ -35,47 +69,48 @@ public partial class CollageEditorWindow : Window
         public required TranslateTransform Transform { get; init; }
     }
 
+    // Sizing limits and animation timing constants
     private const double MaxTileSize = 164;
     private const double MinTileSize = 48;
     private const double MaxTrayWidth = 148;
     private const double MinTrayWidth = 102;
-    private const int HoverDwellMs = 160;
+    private const int HoverDwellMs = 160; // Wait 160ms over a target before triggering curtain/swap animation
 
     private static readonly Duration ShiftDuration = new(TimeSpan.FromMilliseconds(140));
     private static readonly IEasingFunction ShiftEase = new CubicEase { EasingMode = EasingMode.EaseOut };
 
-    private List<CollageItem> _included;
-    private readonly List<CollageItem> _omitted = new(); // index 0 = most recently omitted
-    private readonly Dictionary<string, BitmapImage?> _thumbCache = new();
+    private List<CollageItem> _included;                                  // Photos currently on the collage matte
+    private readonly List<CollageItem> _omitted = new();                  // Photos parked in the right tray (index 0 = newest)
+    private readonly Dictionary<string, BitmapImage?> _thumbCache = new(); // Cached 300px thumbnails so we only read disk once
     private readonly List<TileVisual> _tiles = new();
     private readonly DispatcherTimer _hoverDwellTimer;
 
     private int _cols = 1;
     private int _rows = 1;
 
-    // Responsive dimensions (recomputed on layout or window resize)
+    // Responsive dimensions (recomputed automatically on layout switch or window resize)
     private double _tileSize = MaxTileSize;
     private double _tileGap = 12;
     private double _stagePad = 20;
-    private double _curtainSpread = 14;
+    private double _curtainSpread = 14; // How many pixels neighbors slide apart to preview an Insert
     private double _trayWidth = MaxTrayWidth;
     private double _omittedThumbSize = 96;
 
-    // Drag state
+    // Active mouse-drag tracking state
     private DragOrigin _pressOrigin = DragOrigin.None;
     private int _pressedIndex = -1;
     private CollageItem? _draggedItem;
-    private Point _pressPoint;
-    private Point _ghostOffset;
+    private Point _pressPoint;  // Where the mouse button went down (to detect real drag vs. click)
+    private Point _ghostOffset; // Where inside the tile you grabbed it, so it doesn't snap awkwardly under your finger
     private bool _isDragging;
 
-    private List<CollageItem> _baseOrder = new();
-    private List<CollageItem> _previewOrder = new();
-    private Border? _ghostElement;
-    private Border? _ghostBadge;
+    private List<CollageItem> _baseOrder = new();    // Snapshot of the grid order when the drag began (for Esc cancel)
+    private List<CollageItem> _previewOrder = new(); // Live reordered list shown while dragging
+    private Border? _ghostElement;                   // Floating translucent copy of the tile following the mouse
+    private Border? _ghostBadge;                     // Small "SWAP" or "OMIT" pill stamped on the ghost tile
     private TextBlock? _ghostBadgeText;
 
-    // Committed vs pending hover target
+    // "Active" = currently animated on screen; "Pending" = waiting for the 160ms dwell timer to confirm intent
     private DropMode _activeMode = DropMode.None;
     private int _activeTarget = -1;
     private int _activeRow = -1;
@@ -95,6 +130,7 @@ public partial class CollageEditorWindow : Window
         RebuildAll();
     }
 
+    /// <summary>Opens Collage Studio and returns the ordered files + layout (or null if canceled).</summary>
     public static CollageResult? ShowEditor(string[] files)
     {
         var win = new CollageEditorWindow(files);
@@ -124,6 +160,10 @@ public partial class CollageEditorWindow : Window
         RebuildAll();
     }
 
+    /// <summary>
+    /// Calculates the ideal grid columns/rows and tile size so the entire collage fits comfortably
+    /// inside the window while keeping clear breathing room away from the right-side Omitted Tray.
+    /// </summary>
     private void UpdateResponsiveMetrics()
     {
         string layout = GetSelectedLayout();
@@ -134,6 +174,7 @@ public partial class CollageEditorWindow : Window
         }
         else
         {
+            // "auto" takes the square root (e.g. 6 images -> 3 columns x 2 rows)
             _cols = layout switch
             {
                 "horizontal" => Math.Max(1, _included.Count),
@@ -153,11 +194,11 @@ public partial class CollageEditorWindow : Window
         _omittedThumbSize = Math.Round(Math.Clamp(_trayWidth - 46, 54, 96));
         OmittedTrayContainer.Width = _trayWidth;
 
-        // Keep the centered collage clear of the right-side Omitted Tray even at minimum window size
+        // Subtract 2x trayWidth so the centered matte stays symmetrical and never slides under the right tray
         double maxAllowedCollageW = Math.Max(160, wsW - (_trayWidth * 2.0) - 28.0);
         double maxAllowedCollageH = Math.Max(140, wsH - 28.0);
 
-        // Iteratively fit tileSize + proportional gap/padding into both maxAllowedCollageW and maxAllowedCollageH
+        // Two quick refinement passes solve the circular dependency between tile size and proportional gap/padding
         double candidate = MaxTileSize;
         for (int pass = 0; pass < 2; pass++)
         {
@@ -175,15 +216,17 @@ public partial class CollageEditorWindow : Window
         _curtainSpread = Math.Max(8, Math.Round(_tileSize * 0.085));
     }
 
+    /// <summary>Converts a flat slot number (0, 1, 2, 3...) into its exact (X, Y) pixel corner inside the grid.</summary>
     private Point GetSlotPosition(int slotIndex)
     {
-        int col = slotIndex % _cols;
-        int row = slotIndex / _cols;
+        int col = slotIndex % _cols; // Remainder = column left-to-right
+        int row = slotIndex / _cols; // Whole division = row top-to-bottom
         double x = _stagePad + col * (_tileSize + _tileGap);
         double y = _stagePad + row * (_tileSize + _tileGap);
         return new Point(x, y);
     }
 
+    /// <summary>Redraws the collage grid, the omitted tray, and the footer count badge all together.</summary>
     private void RebuildAll()
     {
         UpdateResponsiveMetrics();
@@ -196,6 +239,7 @@ public partial class CollageEditorWindow : Window
         BuildBtn.IsEnabled = _included.Count > 0;
     }
 
+    /// <summary>Clears and recreates every tile on the white collage matte, wiring double-click omit and drag start.</summary>
     private void RebuildGrid()
     {
         TileCanvas.Children.Clear();
@@ -236,7 +280,7 @@ public partial class CollageEditorWindow : Window
             var transform = new TranslateTransform(pos.X, pos.Y);
 
             var tile = CreateTileVisual(item, _tileSize, transform, isGhost: false);
-            int captureIdx = i;
+            int captureIdx = i; // Copy loop variable so each tile's click handler remembers its own index
             tile.MouseLeftButtonDown += (_, e) =>
             {
                 if (e.ClickCount == 2)
@@ -264,6 +308,7 @@ public partial class CollageEditorWindow : Window
         }
     }
 
+    /// <summary>Populates the vertical right-hand tray with thumbnail cards for omitted photos.</summary>
     private void RebuildOmittedTray()
     {
         OmittedStack.Children.Clear();
@@ -335,6 +380,7 @@ public partial class CollageEditorWindow : Window
             : Visibility.Collapsed;
     }
 
+    /// <summary>Shows the Omitted Tray whenever at least one photo is omitted OR while you are dragging a tile.</summary>
     private void UpdateOmittedTrayVisibility()
     {
         bool show = _isDragging || _omitted.Count > 0;
@@ -345,6 +391,7 @@ public partial class CollageEditorWindow : Window
             : Visibility.Collapsed;
     }
 
+    /// <summary>Moves a photo out of the collage grid and places it at the top of the Omitted Tray.</summary>
     private void OmitFromGrid(int gridIndex)
     {
         if (gridIndex < 0 || gridIndex >= _included.Count) return;
@@ -356,6 +403,7 @@ public partial class CollageEditorWindow : Window
         RebuildAll();
     }
 
+    /// <summary>Puts an omitted photo back into the collage grid at its remembered original slot.</summary>
     private void RestoreFromOmitted(CollageItem item)
     {
         if (!_omitted.Remove(item)) return;
@@ -365,6 +413,7 @@ public partial class CollageEditorWindow : Window
         RebuildAll();
     }
 
+    /// <summary>Builds one square photo tile (and adds the hidden SWAP/OMIT badge if it's the dragged ghost copy).</summary>
     private Border CreateTileVisual(CollageItem item, double size, TranslateTransform? transform, bool isGhost)
     {
         var border = new Border
@@ -429,6 +478,9 @@ public partial class CollageEditorWindow : Window
         return border;
     }
 
+    // =========================================================================
+    // DRAG-AND-DROP LIFECYCLE (START -> MOVE -> DWELL -> ANIMATE -> DROP)
+    // =========================================================================
     private void OnWorkspaceMouseMove(object sender, MouseEventArgs e)
     {
         if (e.LeftButton != MouseButtonState.Pressed)
@@ -446,6 +498,7 @@ public partial class CollageEditorWindow : Window
         if (!_isDragging)
         {
             if (_pressOrigin == DragOrigin.None || _draggedItem == null) return;
+            // Wait until mouse moves past Windows' official click-vs-drag threshold so double-clicks don't accidentally drag!
             if (Math.Abs(wsPos.X - _pressPoint.X) < SystemParameters.MinimumHorizontalDragDistance &&
                 Math.Abs(wsPos.Y - _pressPoint.Y) < SystemParameters.MinimumVerticalDragDistance)
                 return;
@@ -456,6 +509,7 @@ public partial class CollageEditorWindow : Window
         UpdateDrag(wsPos, e.GetPosition(StageGrid));
     }
 
+    /// <summary>Dims the original tile in place, spawns a floating ghost with a drop shadow, and reveals insertion guides.</summary>
     private void BeginDrag(Point wsPos)
     {
         if (_draggedItem == null) return;
@@ -501,6 +555,7 @@ public partial class CollageEditorWindow : Window
         RedrawOverlay();
     }
 
+    /// <summary>Moves the floating ghost under the cursor and checks whether you're hovering over the Omitted Tray or a grid zone.</summary>
     private void UpdateDrag(Point wsPos, Point stagePos)
     {
         if (_ghostElement != null)
@@ -511,6 +566,7 @@ public partial class CollageEditorWindow : Window
 
         bool overOmittedTray = wsPos.X >= WorkspaceGrid.ActualWidth - _trayWidth;
 
+        // Dragging over the right-hand Omitted Tray activates immediately (no dwell delay needed)
         if (overOmittedTray)
         {
             _hoverDwellTimer.Stop();
@@ -531,6 +587,7 @@ public partial class CollageEditorWindow : Window
             return;
         }
 
+        // Over the grid: wait 160ms on the same spot before shifting tiles around
         var (mode, target, row) = HitTestGrid(stagePos);
         if (mode == _pendingMode && target == _pendingTarget && row == _pendingRow) return;
 
@@ -588,6 +645,12 @@ public partial class CollageEditorWindow : Window
         }
     }
 
+    /// <summary>
+    /// Decides what a mouse position over the collage grid means:
+    ///   - Outer ~24% left/right (or top/bottom in Vertical Strip) edges of a tile -> INSERT in that gap.
+    ///   - Middle ~52% of another tile -> SWAP places with it.
+    ///   - Dragging onto your own starting slot or right beside it -> None (no-op).
+    /// </summary>
     private (DropMode Mode, int Target, int Row) HitTestGrid(Point pos)
     {
         int n = _baseOrder.Count;
@@ -640,6 +703,11 @@ public partial class CollageEditorWindow : Window
         return IsSelfSlot(slot) ? (DropMode.None, -1, -1) : (DropMode.Swap, slot, r);
     }
 
+    /// <summary>
+    /// Smoothly animates tiles into their live preview positions:
+    ///   - In Insert mode, parts tiles left/right (or up/down) like curtains around the orange insertion line.
+    ///   - In Swap mode, slides the target tile into the dragged tile's slot!
+    /// </summary>
     private void ApplyLivePreviewOrder()
     {
         for (int i = 0; i < _tiles.Count; i++)
@@ -669,6 +737,7 @@ public partial class CollageEditorWindow : Window
         }
         else if (_pressOrigin == DragOrigin.Omitted && _activeMode == DropMode.Swap && _activeTarget >= 0 && _activeTarget < _tiles.Count)
         {
+            // Slightly fade the grid tile that will be replaced when swapping an Omitted photo in
             _tiles[_activeTarget].Element.Opacity = 0.45;
         }
 
@@ -713,12 +782,14 @@ public partial class CollageEditorWindow : Window
         }
     }
 
+    /// <summary>Glides a tile smoothly to its new (X, Y) coordinate over 140ms with a gentle ease-out curve.</summary>
     private static void AnimateTile(TranslateTransform transform, Point target)
     {
         transform.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(target.X, ShiftDuration) { EasingFunction = ShiftEase });
         transform.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(target.Y, ShiftDuration) { EasingFunction = ShiftEase });
     }
 
+    /// <summary>Paints dashed teal drop-zone guides between tiles, plus a solid orange bar for Insert or a glowing ring for Swap.</summary>
     private void RedrawOverlay()
     {
         OverlayCanvas.Children.Clear();
@@ -812,6 +883,7 @@ public partial class CollageEditorWindow : Window
         if (_isDragging) FinishDrag(commit: false);
     }
 
+    /// <summary>Pressing Escape mid-drag cancels the drag and snaps every tile back to where it started.</summary>
     private void OnWindowKeyDown(object sender, KeyEventArgs e)
     {
         if (e.Key == Key.Escape && _isDragging)
@@ -822,6 +894,10 @@ public partial class CollageEditorWindow : Window
         }
     }
 
+    /// <summary>
+    /// Cleans up the ghost tile and overlay, then either commits the new order/swap/omit
+    /// or rolls everything back to _baseOrder if canceled.
+    /// </summary>
     private void FinishDrag(bool commit)
     {
         _hoverDwellTimer.Stop();
@@ -830,6 +906,7 @@ public partial class CollageEditorWindow : Window
         var draggedItem = _draggedItem;
         int pressedIndex = _pressedIndex;
 
+        // If you dropped super quickly before the 160ms dwell timer ticked, honor your pending target!
         if (commit && _activeMode == DropMode.None && _pendingMode != DropMode.None)
         {
             _activeMode = _pendingMode;
@@ -880,6 +957,7 @@ public partial class CollageEditorWindow : Window
                 }
                 else if (_activeMode == DropMode.Swap && _activeTarget >= 0 && _activeTarget < _baseOrder.Count)
                 {
+                    // Swapping an omitted photo onto a grid tile puts the displaced grid photo into the Omitted Tray!
                     var displaced = _baseOrder[_activeTarget];
                     displaced.OriginalIndex = _activeTarget;
                     _omitted.Remove(draggedItem);
@@ -909,6 +987,7 @@ public partial class CollageEditorWindow : Window
         _draggedItem = null;
     }
 
+    /// <summary>Loads and caches a 300px thumbnail into memory (reading via MemoryStream so the file isn't locked on disk).</summary>
     private BitmapImage? LoadThumb(string path)
     {
         if (_thumbCache.TryGetValue(path, out var cached)) return cached;

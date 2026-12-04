@@ -1,3 +1,30 @@
+// =============================================================================
+// Clementine — Radial drag-and-drop media converter and creative studio
+// Copyright (c) 2026 CARBERITE LLC
+// Licensed under the GNU General Public License v3.0 (GPL-3.0-only). See LICENSE.
+//
+// WHAT THIS FILE DOES:
+// AudioEditorWindow.xaml.cs orchestrates edits inside Audio Studio and ensures the
+// editor allows you to work on any audio file with clear visual feedback.
+//
+// It converts your input audio file into a temporary WAV file while you work on it,
+// allowing for:
+//
+//   1. Universal Playback:
+//		  Windows' built-in MediaPlayer understands WAV every time, even if your
+//		  original file is FLAC, OGG, Opus, or AIFF!
+//   2. Instant Visual Waveform:
+//		  Reading the uncompressed WAV lets us draw 520 crisp sound-volume bars
+//		  so you can literally SEE where each word starts and stops.
+//   3. Live Preview Ducking:
+//		  While you play back your edit, our 30ms timer checks if the playhead
+//		  just crossed a Bleep or Mute box and instantly mutes the preview volume
+//		  so you can verify your timing before exporting.
+//
+// Note: We never touch your original audio file—when you close the window,
+// the temporary preview WAV is deleted cleanly, and FFmpeg exports fresh clips!
+// =============================================================================
+
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -16,19 +43,20 @@ namespace Clementine;
 
 public partial class AudioEditorWindow : Window
 {
+    /// <summary>Tracks what the user is currently dragging on the waveform canvas.</summary>
     private enum WaveDragMode { None, Playhead, InHandle, OutHandle, PaintCensor }
 
-    private const double WavePadX = 14;
+    private const double WavePadX = 14; // Left/right breathing room so the teal [ ] brackets aren't clipped
 
     private readonly string _audioPath;
     private readonly AppSettings _settings;
-    private readonly string _tempWavPath;
+    private readonly string _tempWavPath;             // Temporary mono WAV used for smooth playback & waveform peaks
     private readonly CancellationTokenSource _cts = new();
-    private readonly MediaPlayer _player = new();
-    private readonly DispatcherTimer _playbackTimer;
+    private readonly MediaPlayer _player = new();     // Invisible audio-only player built into WPF
+    private readonly DispatcherTimer _playbackTimer;  // Ticks ~33x per second (30ms) to animate the playhead smoothly
 
     private AudioEditTab _activeTab;
-    private AudioCensorKind _selectedCensorKind = AudioCensorKind.Bleep;
+    private AudioCensorKind _selectedCensorKind = AudioCensorKind.Bleep; // Default brush: 1000 Hz TV-style Bleep
     private AudioEncoderId _selectedAudioEncoder = AudioEncoderId.Auto;
     private AudioWaveformData? _waveform;
 
@@ -39,11 +67,11 @@ public partial class AudioEditorWindow : Window
     private bool _isPlaying;
     private bool _updatingExportCombo;
 
-    private readonly List<double> _splitPoints = new();
-    private List<AudioCensorSpan> _censors = new();
-    private readonly Stack<List<AudioCensorSpan>> _undoStack = new();
+    private readonly List<double> _splitPoints = new();               // Orange dashed split cuts (in seconds)
+    private List<AudioCensorSpan> _censors = new();                   // Orange BLEEP & purple MUTE spans
+    private readonly Stack<List<AudioCensorSpan>> _undoStack = new(); // Ctrl+Z history for censor spans
 
-    // Drag state
+    // Live mouse-drag state on the waveform
     private WaveDragMode _dragMode = WaveDragMode.None;
     private double _paintStartSec;
     private double _paintEndSec;
@@ -77,6 +105,10 @@ public partial class AudioEditorWindow : Window
         Closed += (_, _) => Cleanup();
     }
 
+    /// <summary>
+    /// Opens Audio Studio as a modal window and returns the completed AudioEditSpec recipe
+    /// when the user clicks "Export Audio" (or null if they clicked Cancel).
+    /// </summary>
     public static AudioEditSpec? ShowEditor(string audioPath, AudioEditTab initialTab, AppSettings settings)
     {
         var win = new AudioEditorWindow(audioPath, initialTab, settings);
@@ -101,6 +133,9 @@ public partial class AudioEditorWindow : Window
         return null;
     }
 
+    // =========================================================================
+    // AUDIO EXPORT FORMAT SELECTOR
+    // =========================================================================
     private void PopulateAudioExportPresets()
     {
         _updatingExportCombo = true;
@@ -128,6 +163,10 @@ public partial class AudioEditorWindow : Window
         }
     }
 
+    /// <summary>
+    /// Updates the small bottom hint explaining whether Audio Studio can do an instant Fast Copy
+    /// or needs to re-encode (required whenever Bleep/Mute censors are painted or a new format is chosen).
+    /// </summary>
     private void UpdateExportHint()
     {
         bool hasCensors = _censors.Count > 0;
@@ -155,6 +194,9 @@ public partial class AudioEditorWindow : Window
         }
     }
 
+    /// <summary>
+    /// Asks AudioEditEngine to decode the audio into our temporary preview WAV and compute 520 volume peak bars.
+    /// </summary>
     private async Task InitializeAudioAsync()
     {
         try
@@ -258,7 +300,7 @@ public partial class AudioEditorWindow : Window
     }
 
     // =========================================================================
-    // PLAYBACK & MARKERS
+    // PLAYBACK, MARKERS & UNDO
     // =========================================================================
     private void OnPlayPauseClick(object sender, RoutedEventArgs e)
     {
@@ -286,6 +328,10 @@ public partial class AudioEditorWindow : Window
         PlayPauseBtn.Content = "\u25B6 Play";
     }
 
+    /// <summary>
+    /// Runs every 30ms during playback: moves the white playhead needle, auto-mutes live audio
+    /// whenever the playhead passes over a Bleep/Mute box, and stops cleanly at your Out handle.
+    /// </summary>
     private void OnPlaybackTick(object? sender, EventArgs e)
     {
         if (!_isPlaying) return;
@@ -367,11 +413,13 @@ public partial class AudioEditorWindow : Window
         UpdateSummaryAndWaveform();
     }
 
+    /// <summary>Removes any split cuts that ended up outside the [In .. Out] range after tightening handles.</summary>
     private void PruneSplits()
     {
         _splitPoints.RemoveAll(s => s <= _inSec + 0.15 || s >= _outSec - 0.15);
     }
 
+    /// <summary>Slices the trimmed [In .. Out] audio at every orange split marker into separate AudioSegments.</summary>
     private List<AudioSegment> BuildSegments()
     {
         var result = new List<AudioSegment>();
@@ -422,6 +470,7 @@ public partial class AudioEditorWindow : Window
         _mouseDownPt = e.GetPosition(WaveformCanvas);
         double x = _mouseDownPt.X;
 
+        // First check if the user grabbed one of the two teal [ ] trim brackets
         if (Math.Abs(x - TimeToX(_inSec)) <= 10)
         {
             _dragMode = WaveDragMode.InHandle;
@@ -432,6 +481,7 @@ public partial class AudioEditorWindow : Window
         }
         else if (_activeTab == AudioEditTab.Bleep)
         {
+            // In Bleep/Mute tab, dragging paints a new censor region (a quick click still seeks the playhead!)
             _dragMode = WaveDragMode.PaintCensor;
             _paintStartSec = XToTime(x);
             _paintEndSec = _paintStartSec;
@@ -446,6 +496,7 @@ public partial class AudioEditorWindow : Window
         WaveformCanvas.CaptureMouse();
     }
 
+    /// <summary>Right-clicking over a Bleep/Mute box removes that box; otherwise right-clicking near a Split cut removes the cut.</summary>
     private void OnWaveformRightClick(object sender, MouseButtonEventArgs e)
     {
         if (_durationSec <= 0) return;
@@ -532,6 +583,7 @@ public partial class AudioEditorWindow : Window
             double s = Math.Min(_paintStartSec, _paintEndSec);
             double end = Math.Max(_paintStartSec, _paintEndSec);
 
+            // Tiny click (< 5px or < 0.04s) -> treat as a normal scrub seek instead of creating an invisible censor!
             if (dx < 5 || end - s < 0.04)
             {
                 SeekTo(_paintStartSec);
@@ -578,6 +630,13 @@ public partial class AudioEditorWindow : Window
         UpdateTimecodeAndWaveform();
     }
 
+    /// <summary>
+    /// Paints the entire waveform display from back to front:
+    ///   1. Center horizon line + 520 vertical amplitude bars (bright teal inside trim, dimmed outside).
+    ///   2. Semi-transparent dark curtains over the trimmed-out left &amp; right tails.
+    ///   3. Committed &amp; in-progress BLEEP (orange) / MUTE (purple) censor rectangles.
+    ///   4. Dashed orange Split cut lines, teal In/Out brackets, and the white playhead needle!
+    /// </summary>
     private void DrawWaveform()
     {
         WaveformCanvas.Children.Clear();
@@ -593,6 +652,7 @@ public partial class AudioEditorWindow : Window
         double outX = TimeToX(_outSec);
         double playX = TimeToX(_playheadSec);
 
+        // Subtle horizontal centerline representing total silence (0 amplitude)
         WaveformCanvas.Children.Add(new Line
         {
             X1 = WavePadX, X2 = w - WavePadX,
@@ -601,6 +661,7 @@ public partial class AudioEditorWindow : Window
             StrokeThickness = 1
         });
 
+        // Draw each vertical volume peak bar symmetrically above and below midY
         var peaks = _waveform.Peaks;
         double barStep = trackW / peaks.Length;
         double barWidth = Math.Max(1.2, barStep - 0.7);
@@ -624,6 +685,7 @@ public partial class AudioEditorWindow : Window
             WaveformCanvas.Children.Add(bar);
         }
 
+        // Darken the trimmed-off regions outside [In .. Out]
         var outMask = new SolidColorBrush(Color.FromArgb(110, 10, 12, 18));
         if (inX > WavePadX)
         {
@@ -638,9 +700,11 @@ public partial class AudioEditorWindow : Window
             WaveformCanvas.Children.Add(rightDim);
         }
 
+        // Committed Bleep / Mute spans
         foreach (var span in _censors)
             DrawCensorSpan(span.StartSeconds, span.EndSeconds, span.Kind, h, isPreview: false);
 
+        // Live dashed preview box while currently painting a new Bleep / Mute span
         if (_dragMode == WaveDragMode.PaintCensor)
         {
             double ps = Math.Min(_paintStartSec, _paintEndSec);
@@ -649,6 +713,7 @@ public partial class AudioEditorWindow : Window
                 DrawCensorSpan(ps, pe, _selectedCensorKind, h, isPreview: true);
         }
 
+        // Orange dashed split markers
         foreach (var cut in _splitPoints)
         {
             double cx = TimeToX(cut);
@@ -662,6 +727,7 @@ public partial class AudioEditorWindow : Window
             });
         }
 
+        // Top & bottom teal selection rails + left/right draggable handles
         var cyanBrush = new SolidColorBrush(Color.FromRgb(64, 196, 214));
         WaveformCanvas.Children.Add(new Line { X1 = inX, X2 = outX, Y1 = 2, Y2 = 2, Stroke = cyanBrush, StrokeThickness = 1.5 });
         WaveformCanvas.Children.Add(new Line { X1 = inX, X2 = outX, Y1 = h - 2, Y2 = h - 2, Stroke = cyanBrush, StrokeThickness = 1.5 });
@@ -669,6 +735,7 @@ public partial class AudioEditorWindow : Window
         DrawRangeHandle(inX, h, isStart: true);
         DrawRangeHandle(outX, h, isStart: false);
 
+        // White vertical playhead line + top triangle pointer
         WaveformCanvas.Children.Add(new Line
         {
             X1 = playX, X2 = playX,
@@ -683,6 +750,7 @@ public partial class AudioEditorWindow : Window
         });
     }
 
+    /// <summary>Draws one shaded censor box (orange for BLEEP, purple for MUTE) with a small label pill if wide enough.</summary>
     private void DrawCensorSpan(double startSec, double endSec, AudioCensorKind kind, double h, bool isPreview)
     {
         double x0 = TimeToX(startSec);
@@ -743,7 +811,7 @@ public partial class AudioEditorWindow : Window
     }
 
     // =========================================================================
-    // SHORTCUTS & LIFECYCLE
+    // KEYBOARD SHORTCUTS & CLEANUP
     // =========================================================================
     private void OnWindowKeyDown(object sender, KeyEventArgs e)
     {
@@ -770,6 +838,7 @@ public partial class AudioEditorWindow : Window
         Close();
     }
 
+    /// <summary>Stops playback, releases the preview WAV handle, and deletes the temp WAV file from %TEMP%.</summary>
     private void Cleanup()
     {
         _playbackTimer.Stop();

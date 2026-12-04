@@ -1,3 +1,27 @@
+// =============================================================================
+// Clementine — Radial drag-and-drop media converter and creative studio
+// Copyright (c) 2026 CARBERITE LLC
+// Licensed under the GNU General Public License v3.0 (GPL-3.0-only). See LICENSE.
+//
+// WHAT THIS FILE DOES:
+// MetadataEditorWindow.xaml.cs is the brain behind Metadata Studio.
+//
+// It adapts automatically depending on whether you dropped 1 file or
+// a whole batch of files:
+//   - Single-File Mode (ShowEditor):
+//       Reads every existing tag from that file, highlights any GPS/Device/PII
+//       warnings in red or orange, and lets you edit, add custom tags, strip
+//       sensitive fields, or wipe everything clean.
+//   - Batch Mode (ShowBatchEditor):
+//       Scans all dropped files, shows a privacy summary for each file on the
+//       right, and lets you either apply shared tags across the whole batch
+//       (while leaving blank boxes untouched!) or scrub the entire batch in
+//       one click.
+//
+// Just like every other Clementine studio, it NEVER overwrites your originals—
+// it returns a MetadataEditSpec recipe so MetadataEngine saves clean copies.
+// =============================================================================
+
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -12,6 +36,7 @@ namespace Clementine;
 
 public partial class MetadataEditorWindow : Window
 {
+    /// <summary>Keeps track of one editable row's Key textbox, Value textbox, and whether the user added it as a custom tag.</summary>
     private sealed class EditableRow
     {
         public required TextBox KeyBox { get; init; }
@@ -22,15 +47,15 @@ public partial class MetadataEditorWindow : Window
     private readonly string[] _files;
     private readonly FileCategory _singleCategory;
     private readonly bool _isBatchMode;
-    private readonly CancellationTokenSource _cts = new();
+    private readonly CancellationTokenSource _cts = new(); // Cancels background scanning if user closes window early
 
-    private MetadataSnapshot? _singleSnapshot;
-    private BatchMetadataPreview? _batchPreview;
+    private MetadataSnapshot? _singleSnapshot;    // Original scanned metadata for 1 file (also used by Reset button)
+    private BatchMetadataPreview? _batchPreview;  // Original scanned summary for multiple files
     private readonly List<EditableRow> _rows = new();
 
-    private bool _scrubAllArmed;
-    private bool _stripSensitiveArmed;
-    private bool _isReadOnly;
+    private bool _scrubAllArmed;        // True when the user clicked "Scrub All Metadata"
+    private bool _stripSensitiveArmed;  // True when the user clicked "Strip GPS & Device Info"
+    private bool _isReadOnly;           // True for formats like .txt or .zip that cannot store embedded metadata
 
     private MetadataEditorWindow(string[] files, FileCategory singleCategory, bool isBatchMode)
     {
@@ -52,6 +77,7 @@ public partial class MetadataEditorWindow : Window
         {
             Title = $"Clementine — Metadata Studio ({Path.GetFileName(files[0])})";
             FileSubtitleText.Text = $"{Path.GetFileName(files[0])}  |  {singleCategory}";
+            // Only images carry hidden EXIF camera baggage outside the editable fields
             if (singleCategory != FileCategory.Image)
                 StripHiddenCheck.Visibility = Visibility.Collapsed;
         }
@@ -64,18 +90,21 @@ public partial class MetadataEditorWindow : Window
         };
     }
 
+    /// <summary>Opens Metadata Studio for a single file and returns the edit recipe (or null if canceled).</summary>
     public static MetadataEditSpec? ShowEditor(string filePath, FileCategory category)
     {
         var win = new MetadataEditorWindow([filePath], category, isBatchMode: false);
         return ShowAndBuildSpec(win);
     }
 
+    /// <summary>Opens Batch Metadata Studio for multiple files and returns the batch recipe (or null if canceled).</summary>
     public static MetadataEditSpec? ShowBatchEditor(string[] files)
     {
         var win = new MetadataEditorWindow(files, FileCategory.Unknown, isBatchMode: true);
         return ShowAndBuildSpec(win);
     }
 
+    /// <summary>Shows the dialog and translates all user inputs into a clean MetadataEditSpec for MetadataEngine.</summary>
     private static MetadataEditSpec? ShowAndBuildSpec(MetadataEditorWindow win)
     {
         if (win.ShowDialog() != true) return null;
@@ -105,6 +134,7 @@ public partial class MetadataEditorWindow : Window
             StripSensitiveTags: win._stripSensitiveArmed);
     }
 
+    /// <summary>Runs the metadata scan in the background right after the window opens so the UI never freezes.</summary>
     private async Task LoadAsync()
     {
         try
@@ -123,6 +153,7 @@ public partial class MetadataEditorWindow : Window
         catch (OperationCanceledException) { }
     }
 
+    /// <summary>Fills both columns and the top Privacy Badge for a single file.</summary>
     private void PopulateFromSingle(MetadataSnapshot snap)
     {
         _scrubAllArmed = false;
@@ -157,6 +188,7 @@ public partial class MetadataEditorWindow : Window
         UpdateActionBannerAndSaveButton();
     }
 
+    /// <summary>Fills both columns and the top Privacy Badge for a multi-file batch scan.</summary>
     private void PopulateFromBatch(BatchMetadataPreview batch)
     {
         _scrubAllArmed = false;
@@ -198,6 +230,7 @@ public partial class MetadataEditorWindow : Window
         UpdateActionBannerAndSaveButton();
     }
 
+    /// <summary>Disables editing buttons cleanly when inspecting a format that only has read-only file info.</summary>
     private void ShowReadOnlyMessage(string text)
     {
         FieldsStack.Children.Add(new TextBlock
@@ -214,6 +247,7 @@ public partial class MetadataEditorWindow : Window
         SaveBtn.Content = "Read-Only";
     }
 
+    /// <summary>Colors the top-right Privacy Badge: Red for GPS, Orange for Device/Author PII, Green for Clean, Gray for Read-Only.</summary>
     private void SetPrivacyBadge(bool hasGps, bool hasSens, bool isReadOnly, string gpsText, string sensText, string cleanText)
     {
         if (isReadOnly)
@@ -246,6 +280,7 @@ public partial class MetadataEditorWindow : Window
         }
     }
 
+    /// <summary>Renders the right-hand list of raw EXIF/stream details (or batch file summaries) with optional GPS/DEVICE/PII pills.</summary>
     private void PopulateRightDetails(IReadOnlyList<MetadataEntry> items)
     {
         RawDetailsStack.Children.Clear();
@@ -300,6 +335,12 @@ public partial class MetadataEditorWindow : Window
         }
     }
 
+    /// <summary>
+    /// Adds one editable metadata row to the left column:
+    ///   [ Tag Name (read-only unless custom) ]  [ Value Input Box ]  [ × Clear/Remove ]
+    /// If the user starts typing a value after arming "Scrub All", we automatically disarm Scrub All
+    /// so their newly typed tag won't get wiped out!
+    /// </summary>
     private void AddEditableRow(string key, string value, bool isCustom, string? sensitivityTag)
     {
         var grid = new Grid { Margin = new Thickness(0, 0, 0, 8) };
@@ -384,6 +425,11 @@ public partial class MetadataEditorWindow : Window
         FieldsStack.Children.Add(grid);
     }
 
+    // =========================================================================
+    // ACTION BUTTON HANDLERS (SCRUB ALL / STRIP SENSITIVE / ADD / RESET / SAVE)
+    // =========================================================================
+
+    /// <summary>Clears every visible textbox and arms Full Scrub mode (wipes all embedded tags on save).</summary>
     private void OnScrubAllClick(object sender, RoutedEventArgs e)
     {
         foreach (var row in _rows)
@@ -395,6 +441,7 @@ public partial class MetadataEditorWindow : Window
         UpdateActionBannerAndSaveButton();
     }
 
+    /// <summary>Clears only privacy-sensitive fields (GPS, camera/device, author/software) while leaving Title/Description intact.</summary>
     private void OnStripSensitiveClick(object sender, RoutedEventArgs e)
     {
         foreach (var row in _rows)
@@ -408,6 +455,7 @@ public partial class MetadataEditorWindow : Window
         UpdateActionBannerAndSaveButton();
     }
 
+    /// <summary>Appends a brand-new custom key/value row and highlights "custom_tag" so you can type a name right away.</summary>
     private void OnAddFieldClick(object sender, RoutedEventArgs e)
     {
         AddEditableRow("custom_tag", "", isCustom: true, sensitivityTag: null);
@@ -415,6 +463,7 @@ public partial class MetadataEditorWindow : Window
         _rows[^1].KeyBox.SelectAll();
     }
 
+    /// <summary>Undoes all unsaved edits in the window by reloading the original scanned snapshot.</summary>
     private void OnResetClick(object sender, RoutedEventArgs e)
     {
         if (_isBatchMode && _batchPreview != null)
@@ -423,6 +472,7 @@ public partial class MetadataEditorWindow : Window
             PopulateFromSingle(_singleSnapshot);
     }
 
+    /// <summary>Updates the warning banner and colors the Save button orange when a scrub/strip operation is armed.</summary>
     private void UpdateActionBannerAndSaveButton()
     {
         if (_isReadOnly) return;

@@ -1,3 +1,22 @@
+<!--
+===============================================================================
+Clementine — Radial drag-and-drop media converter and creative studio
+Copyright (c) 2026 CARBERITE LLC
+Licensed under the GNU General Public License v3.0 (GPL-3.0-only). See LICENSE.
+
+WHAT THIS FILE DOES:
+QuickToolDialog.xaml is a "shape-shifting" mini popup box.
+Instead of building 3 separate little windows for simple Tools questions & dialogs,
+Clementine reuses this one card and hides/shows whichever middle
+section it needs:
+  1. SizePanel:   Asks "How small should we compress this file?" (KB or MB + quick buttons)
+  2. ChoicePanel: Shows a vertical list of big choice buttons (like Video Speed or Audio Channels)
+  3. QrPanel:     Displays decoded QR code text in a copyable box (with an "Open Link" button if it's a website)
+
+SizeToContent="Height" tells Windows: "Keep the width at 370px, and automatically
+stretch or shrink the height to fit whichever panel is turned on!"
+===============================================================================
+-->
 <Window x:Class="Clementine.QuickToolDialog"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
@@ -8,6 +27,11 @@
         Topmost="True"
         WindowStartupLocation="CenterScreen"
         ResizeMode="NoResize">
+
+    <!--
+    Main floating card with a teal Tools-mode border (#40C4D6) and rounded corners.
+    Margin="8" leaves invisible breathing room around the card so the soft drop shadow isn't clipped off!
+    -->
     <Border Background="#F714171F"
             BorderBrush="#40C4D6"
             BorderThickness="1.5"
@@ -19,6 +43,7 @@
         </Border.Effect>
 
         <StackPanel>
+            <!-- Top header & helper subtitle (customized by C# for each tool) -->
             <TextBlock x:Name="HeaderText"
                        Text="CLEMENTINE TOOL"
                        FontFamily="Consolas"
@@ -32,13 +57,18 @@
                        TextWrapping="Wrap"
                        Margin="0,3,0,12"/>
 
-            <!-- Target Size Panel -->
+            <!--
+            MODE 1: TARGET FILE SIZE PANEL (Starts hidden via Visibility="Collapsed")
+            Shown when compressing images, videos, audio, or PDFs to a target KB/MB size.
+            -->
             <StackPanel x:Name="SizePanel" Visibility="Collapsed">
                 <DockPanel Margin="0,0,0,8">
+                    <!-- KB / MB unit picker docked to the right -->
                     <ComboBox x:Name="UnitCombo" DockPanel.Dock="Right" Width="74" SelectedIndex="1" Margin="8,0,0,0">
                         <ComboBoxItem Content="KB"/>
                         <ComboBoxItem Content="MB"/>
                     </ComboBox>
+                    <!-- Number box where the user types (or clicks a preset to fill) the target size -->
                     <TextBox x:Name="SizeInput"
                              Text="2"
                              Background="#0E1117"
@@ -48,13 +78,20 @@
                              FontFamily="Consolas"
                              FontSize="14"/>
                 </DockPanel>
+                <!-- WrapPanel arranges quick-pick chips (like "100 KB", "8 MB") side by side and wraps cleanly -->
                 <WrapPanel x:Name="PresetWrap" Margin="0,0,0,12"/>
             </StackPanel>
 
-            <!-- Choice List Panel -->
+            <!--
+            MODE 2: CHOICE LIST PANEL (Starts hidden)
+            C# fills this empty StackPanel with clickable buttons (e.g. "0.5x Half Speed", "2.0x Double Speed").
+            -->
             <StackPanel x:Name="ChoicePanel" Visibility="Collapsed" Margin="0,0,0,12"/>
 
-            <!-- QR Result Panel -->
+            <!--
+            MODE 3: QR RESULT PANEL (Starts hidden)
+            Shows decoded QR text in a read-only scrollable box so users can inspect or copy parts of it.
+            -->
             <StackPanel x:Name="QrPanel" Visibility="Collapsed" Margin="0,0,0,12">
                 <TextBox x:Name="QrResultBox"
                          IsReadOnly="True"
@@ -70,8 +107,9 @@
                          FontSize="12"/>
             </StackPanel>
 
-            <!-- Footer Buttons -->
+            <!-- Footer Buttons: Optional left-side "Open Link", plus right-side Cancel & Run/Close -->
             <DockPanel>
+                <!-- Only made visible when a decoded QR code contains a clickable web URL -->
                 <Button x:Name="ExtraBtn"
                         Content="Open Link"
                         Visibility="Collapsed"
@@ -91,6 +129,7 @@
                             Margin="0,0,8,0"
                             Cursor="Hand"
                             Click="OnCancelClick"/>
+                    <!-- IsDefault="True" means pressing the Enter key on your keyboard automatically clicks Run! -->
                     <Button x:Name="OkBtn"
                             Content="Run"
                             IsDefault="True"

@@ -1,4 +1,33 @@
-﻿using System;
+﻿// =============================================================================
+// Clementine — Radial drag-and-drop media converter and creative studio
+// Copyright (c) 2026 CARBERITE LLC
+// Licensed under the GNU General Public License v3.0 (GPL-3.0-only). See LICENSE.
+//
+// WHAT THIS FILE DOES:
+// PdfMergeEditorWindow.xaml.cs is the brain behind our 3-in-1 visual PDF & Image
+// Page Organizer.
+//
+//   1. Renders Page Thumbnails in a Temp Folder:
+//
+//        - For PDFs:
+//			  Quietly asks Ghostscript to draw every page as a 96-DPI PNG
+//            into a temporary folder (and deletes that temp folder on Close!).
+//        - For Images (Build PDF):
+//			  Decodes them natively or via ImageMagick.
+//
+//   2. Five Ways to Reorder & Edit Pages:
+//
+//        - Drag a card onto another card's middle -> SWAP places.
+//        - Drag a card onto the gap between cards -> INSERT between. 
+//            - With curtain shift AND automatic horizontal edge-scrolling
+//              when you have tons of pages.
+//        - Type a new page number right inside the card's little number box.
+//        - Click "×" / "+" to Omit or Re-include pages.
+//        - Add orange Split markers in Split Mode to chop one PDF into
+//          multiple PDF files.
+// =============================================================================
+
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -17,12 +46,14 @@ using Path = System.IO.Path;
 
 namespace Clementine;
 
+/// <summary>Identifies one exact page inside a source PDF (1-based page number, e.g. Page 1, Page 2).</summary>
 public sealed record PdfPageSpec(string SourceFile, int PageNumber);
 
 public partial class PdfMergeEditorWindow : Window
 {
     private enum DropMode { None, Swap, Insert }
 
+    /// <summary>Holds one page card's source file, page number, rendered preview bitmap, and Included/Omitted switch.</summary>
     private sealed class PageItem
     {
         public required string SourceFile { get; init; }
@@ -31,6 +62,7 @@ public partial class PdfMergeEditorWindow : Window
         public bool Included { get; set; } = true;
     }
 
+    /// <summary>Links a PageItem to its visual Border card and animated horizontal TranslateTransform.</summary>
     private sealed class CardVisual
     {
         public required PageItem Item { get; init; }
@@ -38,6 +70,7 @@ public partial class PdfMergeEditorWindow : Window
         public required TranslateTransform Transform { get; init; }
     }
 
+    // Horizontal filmstrip card measurements & smooth-shift animation settings
     private const double CardWidth = 114;
     private const double CardHeight = 148;
     private const double CardGap = 14;
@@ -50,18 +83,18 @@ public partial class PdfMergeEditorWindow : Window
 
     private readonly string[] _inputFiles;
     private readonly AppSettings _settings;
-    private readonly bool _isImageMode;
-    private readonly bool _isSplitMode;
-    private readonly HashSet<int> _splitAfter = new();
-    private readonly string _tempDir;
-    private readonly CancellationTokenSource _renderCts = new();
+    private readonly bool _isImageMode;                  // True when building a PDF from multiple photos
+    private readonly bool _isSplitMode;                  // True when organizing/splitting 1 PDF into multiple PDFs
+    private readonly HashSet<int> _splitAfter = new();   // Stores card indexes that have an orange scissor cut AFTER them
+    private readonly string _tempDir;                    // Temporary folder holding rendered page PNG previews
+    private readonly CancellationTokenSource _renderCts = new(); // Stops Ghostscript immediately if user closes early
     private readonly DispatcherTimer _hoverDwellTimer;
     private List<PageItem> _pages = new();
     private readonly List<CardVisual> _cards = new();
 
     private int _selectedIndex = -1;
 
-    // Drag state
+    // Active drag tracking state
     private int _pressedIndex = -1;
     private Point _pressPoint;
     private Point _ghostOffset;
@@ -71,7 +104,7 @@ public partial class PdfMergeEditorWindow : Window
     private Border? _ghostElement;
     private Border? _ghostSwapBadge;
 
-    // Committed vs pending hover target
+    // Committed (animated) vs. pending (waiting 160ms) drop target
     private DropMode _activeMode = DropMode.None;
     private int _activeTarget = -1;
     private DropMode _pendingMode = DropMode.None;
@@ -90,6 +123,7 @@ public partial class PdfMergeEditorWindow : Window
         _hoverDwellTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(HoverDwellMs) };
         _hoverDwellTimer.Tick += OnTrayHoverDwellTick;
 
+        // Customize titles and visible buttons for whichever of the 3 studio modes was opened
         if (_isImageMode)
         {
             Title = "Clementine — Build PDF from Images";
@@ -110,6 +144,11 @@ public partial class PdfMergeEditorWindow : Window
         Closed += (_, _) => Cleanup();
     }
 
+    // -------------------------------------------------------------------------
+    // THREE STATIC ENTRY POINTS (ONE FOR EACH MODE)
+    // -------------------------------------------------------------------------
+
+    /// <summary>Mode 1: Merge multiple PDFs -> returns one flat ordered list of included pages.</summary>
     public static IReadOnlyList<PdfPageSpec>? ShowEditor(string[] pdfFiles, AppSettings settings)
     {
         var win = new PdfMergeEditorWindow(pdfFiles, settings, isImageMode: false);
@@ -123,6 +162,7 @@ public partial class PdfMergeEditorWindow : Window
         return null;
     }
 
+    /// <summary>Mode 2: Build PDF from Images -> returns the ordered array of included image paths.</summary>
     public static string[]? ShowImagePdfEditor(string[] imageFiles, AppSettings settings)
     {
         var win = new PdfMergeEditorWindow(imageFiles, settings, isImageMode: true);
@@ -136,6 +176,10 @@ public partial class PdfMergeEditorWindow : Window
         return null;
     }
 
+    /// <summary>
+    /// Mode 3: Split &amp; Organize PDF -> slices the included pages wherever an orange split marker
+    /// sits in _splitAfter, returning a list of page groups (1 output PDF per group!).
+    /// </summary>
     public static IReadOnlyList<IReadOnlyList<PdfPageSpec>>? ShowSplitEditor(string pdfFile, AppSettings settings)
     {
         var win = new PdfMergeEditorWindow([pdfFile], settings, isImageMode: false, isSplitMode: true);
@@ -152,6 +196,7 @@ public partial class PdfMergeEditorWindow : Window
                     current.Add(new PdfPageSpec(p.SourceFile, p.SourcePageNumber));
                 }
 
+                // Reached an orange scissor cut line -> close out this PDF part and start a new bucket!
                 if (win._splitAfter.Contains(i) && current.Count > 0)
                 {
                     groups.Add(current);
@@ -169,6 +214,9 @@ public partial class PdfMergeEditorWindow : Window
         return null;
     }
 
+    // =========================================================================
+    // BACKGROUND THUMBNAIL RENDERING (IMAGES OR GHOSTSCRIPT PDF PAGES)
+    // =========================================================================
     private async Task RenderAllPagesAsync()
     {
         try
@@ -192,6 +240,7 @@ public partial class PdfMergeEditorWindow : Window
         catch (OperationCanceledException) { }
     }
 
+    /// <summary>Loads 900px previews for each dropped image (falling back to ImageMagick for HEIC/WebP/SVG).</summary>
     private async Task LoadImagePreviewsAsync()
     {
         var magick = EngineLocator.Find(EngineKind.ImageMagick);
@@ -230,6 +279,7 @@ public partial class PdfMergeEditorWindow : Window
         }
     }
 
+    /// <summary>Uses Ghostscript at 96 DPI to render every page of every dropped PDF into PNG preview thumbnails.</summary>
     private async Task LoadPdfPreviewsAsync()
     {
         var gs = EngineLocator.Find(EngineKind.Ghostscript);
@@ -245,6 +295,7 @@ public partial class PdfMergeEditorWindow : Window
             string pdf = _inputFiles[fIdx];
             StatusBadge.Text = $"Rendering {Path.GetFileName(pdf)} ({fIdx + 1}/{_inputFiles.Length})...";
 
+            // "%04d" tells Ghostscript to number pages 0001, 0002, 0003... so alphabetical order = exact page order
             string pattern = Path.Combine(_tempDir, $"f{fIdx:D3}_p%04d.png");
             var args = new[]
             {
@@ -275,8 +326,12 @@ public partial class PdfMergeEditorWindow : Window
         }
     }
 
+    // =========================================================================
+    // HORIZONTAL PAGE TRAY & INTERACTIVE CARDS
+    // =========================================================================
     private static double GetSlotX(int slotIndex) => TrayPad + slotIndex * (CardWidth + CardGap);
 
+    /// <summary>Rebuilds the bottom horizontal filmstrip of page cards, divider/split lines, and footer summary.</summary>
     private void RebuildTray()
     {
         TrayCanvas.Children.Clear();
@@ -299,6 +354,7 @@ public partial class PdfMergeEditorWindow : Window
 
             card.PreviewMouseLeftButtonDown += (_, e) =>
             {
+                // Don't start dragging if the user clicked the tiny position TextBox or the ×/+ Omit button!
                 if (IsInsideInteractiveControl(e.OriginalSource as DependencyObject, card)) return;
                 _selectedIndex = idx;
                 _pressedIndex = idx;
@@ -334,6 +390,12 @@ public partial class PdfMergeEditorWindow : Window
         MergeBtn.IsEnabled = includedCount > 0;
     }
 
+    /// <summary>
+    /// Builds one 114x148 page card containing:
+    ///   - Top bar: editable position number box (type a number + Enter to jump!) &amp; ×/+ Omit toggle button.
+    ///   - Middle:  crisp page thumbnail.
+    ///   - Bottom:  source filename and original page number.
+    /// </summary>
     private Border BuildCardElement(PageItem page, int idx, TranslateTransform? transform, bool isGhost)
     {
         bool isSelected = idx == _selectedIndex;
@@ -374,6 +436,7 @@ public partial class PdfMergeEditorWindow : Window
             ToolTip = "Type a new position number and press Enter"
         };
 
+        // Typing e.g. "1" into page #5's box jumps page #5 straight to the front!
         void CommitRenumber()
         {
             if (int.TryParse(numBox.Text.Trim(), out int target1Based))
@@ -398,6 +461,7 @@ public partial class PdfMergeEditorWindow : Window
         };
         numBox.LostFocus += (_, _) => CommitRenumber();
 
+        // "\u00D7" is a clean multiplication cross (×) for Omit; "+" restores an omitted page
         var omitBtn = new Button
         {
             Content = page.Included ? "\u00D7" : "+",
@@ -478,6 +542,9 @@ public partial class PdfMergeEditorWindow : Window
         return card;
     }
 
+    // =========================================================================
+    // TRAY DRAG-TO-SWAP & DRAG-TO-INSERT (WITH AUTO EDGE-SCROLL)
+    // =========================================================================
     private void OnTrayMouseMove(object sender, MouseEventArgs e)
     {
         if (e.LeftButton != MouseButtonState.Pressed)
@@ -541,6 +608,7 @@ public partial class PdfMergeEditorWindow : Window
             Canvas.SetLeft(_ghostElement, hostPos.X - _ghostOffset.X);
         }
 
+        // Auto-scroll the horizontal tray smoothly when you drag near the left or right 48px edges!
         if (scrollViewportPos.X < 48)
             TrayScroll.ScrollToHorizontalOffset(Math.Max(0, TrayScroll.HorizontalOffset - 12));
         else if (scrollViewportPos.X > TrayScroll.ViewportWidth - 48)
@@ -581,6 +649,7 @@ public partial class PdfMergeEditorWindow : Window
         }
     }
 
+    /// <summary>Checks whether X lands on a card's left/right 23% Insert zone or its middle 54% Swap zone.</summary>
     private (DropMode Mode, int Target) HitTestTray(double x)
     {
         int n = _baseOrder.Count;
@@ -605,6 +674,7 @@ public partial class PdfMergeEditorWindow : Window
         return slot == _pressedIndex ? (DropMode.None, -1) : (DropMode.Swap, slot);
     }
 
+    /// <summary>Parts cards left/right like curtains for Insert, or slides the target card over for Swap.</summary>
     private void ApplyLiveTrayPreview()
     {
         var next = _baseOrder.ToList();
@@ -652,6 +722,7 @@ public partial class PdfMergeEditorWindow : Window
         }
     }
 
+    /// <summary>Paints subtle divider ticks, bright orange Split cut lines, active Insert bars, and Swap rings.</summary>
     private void DrawTrayDividerLines(bool isDragging)
     {
         TrayOverlayCanvas.Children.Clear();
@@ -745,6 +816,7 @@ public partial class PdfMergeEditorWindow : Window
         UpdateLargePreview();
     }
 
+    /// <summary>Walks up from the clicked element to check if the click landed inside a TextBox or Button on the card.</summary>
     private static bool IsInsideInteractiveControl(DependencyObject? source, DependencyObject stopAt)
     {
         var cur = source;
@@ -779,6 +851,9 @@ public partial class PdfMergeEditorWindow : Window
         UpdateLargePreview();
     }
 
+    // =========================================================================
+    // LARGE PREVIEW & SPLIT CONTROLS
+    // =========================================================================
     private void UpdateLargePreview()
     {
         if (_selectedIndex < 0 || _selectedIndex >= _pages.Count)
@@ -826,6 +901,7 @@ public partial class PdfMergeEditorWindow : Window
         if (_selectedIndex >= 0 && _selectedIndex < _pages.Count - 1) MovePage(_selectedIndex, _selectedIndex + 1);
     }
 
+    /// <summary>Counts how many non-empty output PDF files the current split markers will create.</summary>
     private int CountOutputParts()
     {
         int parts = 0;
@@ -846,6 +922,7 @@ public partial class PdfMergeEditorWindow : Window
     private void OnToggleSplitAfterClick(object sender, RoutedEventArgs e)
     {
         if (_selectedIndex < 0 || _selectedIndex >= _pages.Count - 1) return;
+        // HashSet.Add returns false if the item was already in the set -> toggles cleanly in 2 lines!
         if (!_splitAfter.Add(_selectedIndex))
             _splitAfter.Remove(_selectedIndex);
         RebuildTray();
@@ -880,6 +957,7 @@ public partial class PdfMergeEditorWindow : Window
         Close();
     }
 
+    /// <summary>Loads a PNG/image into memory cleanly via MemoryStream so temp files can be deleted right away.</summary>
     private static BitmapImage? LoadBitmap(string path, int? decodeWidth = null)
     {
         try
@@ -901,6 +979,7 @@ public partial class PdfMergeEditorWindow : Window
         }
     }
 
+    /// <summary>Stops any running Ghostscript preview job and deletes our temporary preview PNG folder.</summary>
     private void Cleanup()
     {
         _hoverDwellTimer.Stop();

@@ -1,3 +1,34 @@
+// =============================================================================
+// Clementine — Radial drag-and-drop media converter and creative studio
+// Copyright (c) 2026 CARBERITE LLC
+// Licensed under the GNU General Public License v3.0 (GPL-3.0-only). See LICENSE.
+//
+// WHAT THIS FILE DOES:
+// MetadataEngine.cs is the Metadata Studio's importer, exporter, and executor
+// for tag edits/scrubs.
+//
+// Every file format hides its metadata in different pockets, and this file knows
+// how to open, read, edit, and scrub ALL FIVE families:
+//
+//   1. Video & Audio (MP4, MOV, MKV, MP3, FLAC, etc.):
+//        Uses FFmpeg ("-f ffmetadata" and lossless "-c copy -map_metadata -1")
+//        while carefully preserving smartphone rotation flags.
+//   2. Images (JPG, PNG, TIFF, WebP, HEIC, GIF):
+//        Reads/writes standard WPF tags + ImageMagick EXIF strip + custom PNG
+//        "tEXt" chunks + custom JPEG Adobe XMP APP1 packets.
+//   3. PDFs:
+//        Peeks inside the PDF trailer with QPDF and cleanly rewrites/scrubs
+//        the /DOCINFO dictionary using a Ghostscript "pdfmark" script.
+//   4. Microsoft Office (.docx, .xlsx, .pptx):
+//        Office files are actually ZIP folders full of XML files. So we open
+//		  them with C#'s ZipFile and directly edit docProps/core.xml,
+//        docProps/custom.xml, and docProps/app.xml. Meaning zero external tools
+//		  are needed.
+//   5. Batch Merge Mode:
+//        Merges shared tags across mixed file types (e.g. translating
+//        "Author" -> "artist" for songs and "Description" -> "Subject" for PDFs).
+// =============================================================================
+
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -14,13 +45,15 @@ using Path = System.IO.Path;
 
 namespace Clementine;
 
+/// <summary>Describes how incoming edits should be combined with a file's existing tags.</summary>
 public enum MetadataEditMode
 {
-    ReplaceAll,
-    ScrubAll,
-    BatchMerge
+    ReplaceAll, // Single-file edit: replace the file's tags with the exact list shown in the editor
+    ScrubAll,   // Nuclear wipe: strip every embedded tag clean
+    BatchMerge  // Batch edit: keep each file's untouched tags, and only overwrite non-blank fields (or strip sensitive ones)
 }
 
+/// <summary>One metadata key/value pair, plus an optional privacy badge ("GPS", "DEVICE", or "PII").</summary>
 public sealed record MetadataEntry(
     string Key,
     string Value,
@@ -28,6 +61,7 @@ public sealed record MetadataEntry(
     string? SensitivityTag = null,
     bool IsCustom = false);
 
+/// <summary>The full scan result for a single file shown inside MetadataEditorWindow.</summary>
 public sealed record MetadataSnapshot(
     IReadOnlyList<MetadataEntry> EditableFields,
     IReadOnlyList<MetadataEntry> RawDetails,
@@ -36,6 +70,7 @@ public sealed record MetadataSnapshot(
     bool SupportsCustomKeys,
     bool IsEditable);
 
+/// <summary>The combined scan result for a multi-file Batch Metadata Studio session.</summary>
 public sealed record BatchMetadataPreview(
     int TotalFiles,
     int EditableCount,
@@ -45,6 +80,7 @@ public sealed record BatchMetadataPreview(
     IReadOnlyList<MetadataEntry> SuggestedFields,
     IReadOnlyList<MetadataEntry> FileSummaries);
 
+/// <summary>The finished instructions returned by MetadataEditorWindow and applied to each file on save.</summary>
 public sealed record MetadataEditSpec(
     bool ScrubAll,
     bool StripHiddenExtras,
@@ -55,6 +91,7 @@ public sealed record MetadataEditSpec(
 
 public static class MetadataProcessor
 {
+    // Standard friendly field sets shown by default for each file family
     private static readonly string[] ImageEditableKeys =
     [
         "Title", "Author", "Subject", "Comment", "Copyright", "Keywords", "Software"
@@ -85,9 +122,16 @@ public static class MetadataProcessor
         "Title", "Author", "Description", "Comment", "Copyright", "Keywords"
     ];
 
+    // Standard Adobe XMP header bytes + Clementine's XML namespace for storing custom tags inside JPEGs
     private static readonly byte[] XmpApp1Header = Encoding.ASCII.GetBytes("http://ns.adobe.com/xap/1.0/\0");
     private static readonly XNamespace ClementineXmpNs = "http://clementine.app/ns/1.0/";
 
+    /// <summary>
+    /// Checks whether a tag name might leak private info and classifies it into:
+    ///   - "GPS"    (exact location coordinates)
+    ///   - "DEVICE" (camera/phone make, model, lens, serial number)
+    ///   - "PII"    (Personally Identifiable Info: author, creator, artist, software/encoder)
+    /// </summary>
     public static (bool Sensitive, string? Tag) ClassifySensitivity(string key)
     {
         string k = key.ToLowerInvariant();
@@ -100,6 +144,7 @@ public static class MetadataProcessor
         return (false, null);
     }
 
+    /// <summary>Inspects one file and dispatches to the matching format reader (Video, Audio, Image, PDF, or Office).</summary>
     public static async Task<MetadataSnapshot> ReadAsync(string filePath, FileCategory category, CancellationToken ct)
     {
         var ext = Path.GetExtension(filePath).TrimStart('.').ToLowerInvariant();
@@ -122,6 +167,7 @@ public static class MetadataProcessor
         return new MetadataSnapshot([], BuildFileInfoDetails(filePath), false, false, SupportsCustomKeys: false, IsEditable: false);
     }
 
+    /// <summary>Scans every file in a multi-file batch to tally GPS/PII warnings and suggest the best shared tag list.</summary>
     public static async Task<BatchMetadataPreview> ReadBatchPreviewAsync(string[] files, CancellationToken ct)
     {
         int editableCount = 0;
@@ -164,6 +210,7 @@ public static class MetadataProcessor
             summaries.Add(new MetadataEntry(name, status, badge != null, badge));
         }
 
+        // If every file in the batch is the same type (e.g. all MP3s), show that type's tailored keys; otherwise use universal mixed keys
         string[] suggestedKeys = editableCategories.Count == 1
             ? editableCategories.First() switch
             {
@@ -194,6 +241,10 @@ public static class MetadataProcessor
             summaries);
     }
 
+    /// <summary>
+    /// Applies edits or privacy scrubs to one file and writes a clean copy to outputPath.
+    /// In BatchMerge mode, reads this file's existing tags first so blank boxes keep their original values!
+    /// </summary>
     public static async Task<string> ApplyAsync(
         string inputPath,
         string outputPath,
@@ -210,6 +261,7 @@ public static class MetadataProcessor
             var current = await ReadAsync(inputPath, category, ct);
             var merged = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
+            // Start with this file's existing tags (dropping sensitive ones if Strip GPS & Device was armed)
             foreach (var existing in current.EditableFields)
             {
                 if (string.IsNullOrWhiteSpace(existing.Key) || string.IsNullOrWhiteSpace(existing.Value)) continue;
@@ -217,6 +269,7 @@ public static class MetadataProcessor
                 merged[existing.Key] = existing.Value;
             }
 
+            // Overlay any non-blank shared tags typed into the Batch editor
             foreach (var incoming in spec.Fields)
             {
                 if (string.IsNullOrWhiteSpace(incoming.Key) || string.IsNullOrWhiteSpace(incoming.Value)) continue;
@@ -249,6 +302,7 @@ public static class MetadataProcessor
         throw new NotSupportedException($"Metadata editing is not supported for .{ext} files.");
     }
 
+    /// <summary>Translates generic mixed-batch key names into each format's native field name (e.g. Author -> artist for audio).</summary>
     private static string MapBatchKeyForTarget(string key, FileCategory category, string ext)
     {
         if (category == FileCategory.Audio && key.Equals("Author", StringComparison.OrdinalIgnoreCase))
@@ -265,8 +319,10 @@ public static class MetadataProcessor
     }
 
     // =========================================================================
-    // AUDIO & VIDEO (FFmpeg ffmetadata + lossless -c copy)
+    // 1. AUDIO & VIDEO (FFmpeg ffmetadata + lossless -c copy)
     // =========================================================================
+
+    /// <summary>Asks FFmpeg to dump a media file's tags in "key=value" ffmetadata format, plus stream duration/codec info.</summary>
     private static async Task<MetadataSnapshot> ReadMediaMetadataAsync(string filePath, bool isVideo, CancellationToken ct)
     {
         var editable = new List<MetadataEntry>();
@@ -283,8 +339,8 @@ public static class MetadataProcessor
             bool inGlobalSection = true;
             foreach (var rawLine in lines)
             {
-                if (rawLine.StartsWith(';') || rawLine.StartsWith('#')) continue;
-                if (rawLine.StartsWith('[')) { inGlobalSection = false; continue; }
+                if (rawLine.StartsWith(';') || rawLine.StartsWith('#')) continue; // Comment line
+                if (rawLine.StartsWith('[')) { inGlobalSection = false; continue; } // Stop at [CHAPTER] / [STREAM] blocks
                 if (!inGlobalSection) continue;
 
                 int eq = FindUnescapedEquals(rawLine);
@@ -294,7 +350,7 @@ public static class MetadataProcessor
                 string val = UnescapeFfMeta(rawLine[(eq + 1)..].Trim());
                 if (string.IsNullOrWhiteSpace(key)) continue;
 
-                // Keep container brand internals in raw info instead of editable user tags
+                // Keep container brand internals in read-only raw info instead of cluttering user tags
                 if (key.Equals("major_brand", StringComparison.OrdinalIgnoreCase) ||
                     key.Equals("minor_version", StringComparison.OrdinalIgnoreCase) ||
                     key.Equals("compatible_brands", StringComparison.OrdinalIgnoreCase))
@@ -346,6 +402,11 @@ public static class MetadataProcessor
         return new MetadataSnapshot(ordered, raw, hasGps, hasSens, SupportsCustomKeys: true, IsEditable: true);
     }
 
+    /// <summary>
+    /// Rewrites video/audio metadata WITHOUT re-encoding ("-c copy" = instant &amp; zero quality loss!).
+    /// "-map_metadata -1" wipes all old tags cleanly first, then writes only the chosen fields back.
+    /// Carefully preserves smartphone portrait rotation so scrubbing a vertical video never flips it sideways!
+    /// </summary>
     private static async Task<string> WriteMediaMetadataAsync(
         string inputPath,
         string outputPath,
@@ -368,6 +429,7 @@ public static class MetadataProcessor
         {
             var args = new List<string> { "-y", "-hide_banner", "-loglevel", "error" };
 
+            // FFmpeg 7+ uses "-display_rotation:v:0" (counter-clockwise degrees) to preserve upright phone videos
             if (useModernDisplayRotation && rotationCw != 0)
             {
                 int ccw = rotationCw == 180 ? 180 : (rotationCw == 90 ? -90 : 90);
@@ -404,12 +466,14 @@ public static class MetadataProcessor
             if (ext == "mp3")
                 args.AddRange(["-id3v2_version", "3"]);
             else if (ext is "mp4" or "mov" or "m4a")
+                // "+use_metadata_tags" allows saving custom tag names inside MP4/MOV containers
                 args.AddRange(["-movflags", "+use_metadata_tags+faststart"]);
 
             args.Add(outputPath);
             return args;
         }
 
+        // Try modern rotation + all streams first; fall back to legacy rotate tag or video+audio-only mapping if needed
         var res = await ProcessRunner.RunAsync(ffmpeg, BuildArgs(rotationCw != 0, false, false), settings, ct);
         if ((res.ExitCode != 0 || !File.Exists(outputPath)) && rotationCw != 0)
         {
@@ -427,8 +491,15 @@ public static class MetadataProcessor
     }
 
     // =========================================================================
-    // IMAGES (WPF Standard Metadata + PNG tEXt + JPEG XMP + ImageMagick EXIF)
+    // 2. IMAGES (WPF Standard Metadata + PNG tEXt + JPEG XMP + ImageMagick EXIF)
     // =========================================================================
+
+    /// <summary>
+    /// Performs a deep 3-layer scan on an image:
+    ///   1. WPF BitmapMetadata (Title, Author, Camera Make/Model, Date Taken, Dimensions)
+    ///   2. Binary PNG "tEXt" chunks or JPEG Clementine XMP tags (for custom user fields)
+    ///   3. ImageMagick "identify" scan to catch every hidden EXIF &amp; GPS tag!
+    /// </summary>
     private static async Task<MetadataSnapshot> ReadImageMetadataAsync(string filePath, CancellationToken ct)
     {
         var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -540,6 +611,13 @@ public static class MetadataProcessor
         return new MetadataSnapshot(editable, raw, hasGps, hasSens, SupportsCustomKeys: true, IsEditable: true);
     }
 
+    /// <summary>
+    /// Writes updated image metadata or performs a full EXIF/GPS strip:
+    ///   - Full Scrub -> runs ImageMagick "-auto-orient -strip" (fast &amp; guarantees 100% clean pixels!).
+    ///   - Edited JPG/PNG/TIFF -> optionally pre-strips hidden camera baggage, then writes clean WPF
+    ///     metadata (plus custom PNG tEXt chunks or custom JPEG XMP packets).
+    ///   - WebP/HEIC/GIF -> uses ImageMagick "-set key value".
+    /// </summary>
     private static async Task<string> WriteImageMetadataAsync(
         string inputPath,
         string outputPath,
@@ -551,6 +629,7 @@ public static class MetadataProcessor
         var magick = EngineLocator.Find(EngineKind.ImageMagick);
         var stdSet = new HashSet<string>(ImageEditableKeys, StringComparer.OrdinalIgnoreCase);
 
+        // Fast path for total metadata scrub
         if (spec.ScrubAll || spec.Fields.All(f => string.IsNullOrWhiteSpace(f.Value)))
         {
             if (magick != null)
@@ -570,6 +649,7 @@ public static class MetadataProcessor
 
         try
         {
+            // If "Strip hidden EXIF / GPS / camera baggage" is checked, wipe hidden profiles first into a temp copy
             if (spec.StripHiddenExtras && magick != null && ext is "jpg" or "jpeg" or "png" or "tif" or "tiff")
             {
                 tempStripped = Path.Combine(Path.GetTempPath(), $"clementine_mstrip_{Guid.NewGuid():N}.{ext}");
@@ -651,7 +731,7 @@ public static class MetadataProcessor
                     return true;
                 });
 
-                // Embed custom fields into a spec-compliant XMP APP1 packet for JPEGs
+                // Embed custom fields into a spec-compliant Adobe XMP APP1 packet for JPEGs
                 if (ext is "jpg" or "jpeg" && customEntries.Count > 0)
                 {
                     InjectJpegCustomXmpTags(outputPath, customEntries);
@@ -690,8 +770,10 @@ public static class MetadataProcessor
     }
 
     // =========================================================================
-    // PDF (QPDF inspect + Ghostscript pdfmark rewrite/scrub + custom /Info keys)
+    // 3. PDF (QPDF inspect + Ghostscript pdfmark rewrite/scrub + custom /Info keys)
     // =========================================================================
+
+    /// <summary>Uses QPDF to count pages and read the PDF trailer's "/Info" dictionary (Title, Author, Creator, etc.).</summary>
     private static async Task<MetadataSnapshot> ReadPdfMetadataAsync(string filePath, CancellationToken ct)
     {
         var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -706,6 +788,7 @@ public static class MetadataProcessor
             if (!string.IsNullOrWhiteSpace(pagesOut))
                 raw.Add(new MetadataEntry("Pages", pagesOut.Trim()));
 
+            // Find the object ID pointed to by "/Info <num> 0 R" inside the PDF trailer
             var (trailerOut, _) = await RunCaptureAsync(qpdf, ["--show-object=trailer", filePath], ct);
             var infoRef = Regex.Match(trailerOut, @"/Info\s+(\d+)\s+\d+\s+R");
             if (infoRef.Success)
@@ -749,6 +832,10 @@ public static class MetadataProcessor
         return new MetadataSnapshot(editable, raw, HasGpsData: false, hasSens, SupportsCustomKeys: true, IsEditable: true);
     }
 
+    /// <summary>
+    /// Writes a tiny PostScript "/DOCINFO pdfmark" command file and feeds it to Ghostscript alongside
+    /// the original PDF so Ghostscript outputs a fresh copy with updated (or blanked-out) PDF metadata!
+    /// </summary>
     private static async Task<string> WritePdfMetadataAsync(
         string inputPath,
         string outputPath,
@@ -817,8 +904,11 @@ public static class MetadataProcessor
     }
 
     // =========================================================================
-    // OFFICE OPENXML (.docx / .xlsx / .pptx — core.xml + custom.xml)
+    // 4. OFFICE OPENXML (.docx / .xlsx / .pptx — core.xml + custom.xml)
+    // Modern Microsoft Office files are standard ZIP packages containing XML!
     // =========================================================================
+
+    /// <summary>Opens a .docx/.xlsx/.pptx as a ZIP archive and reads docProps/core.xml + docProps/custom.xml.</summary>
     private static MetadataSnapshot ReadOfficeMetadata(string filePath)
     {
         var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -888,6 +978,10 @@ public static class MetadataProcessor
         return new MetadataSnapshot(editable, raw, HasGpsData: false, hasSens, SupportsCustomKeys: true, IsEditable: true);
     }
 
+    /// <summary>
+    /// Copies the Office file, opens the copy as a ZIP archive, updates docProps/core.xml &amp; docProps/custom.xml,
+    /// and (when ScrubAll is armed) clears hidden Company/Manager/Application names inside docProps/app.xml!
+    /// </summary>
     private static string WriteOfficeMetadata(string inputPath, string outputPath, MetadataEditSpec spec)
     {
         File.Copy(inputPath, outputPath, overwrite: true);
@@ -959,7 +1053,7 @@ public static class MetadataProcessor
             var propsRoot = new XElement(cns + "Properties",
                 new XAttribute(XNamespace.Xmlns + "vt", vt));
 
-            int pid = 2;
+            int pid = 2; // OpenXML spec requires custom property IDs ("pid") to start at 2
             foreach (var kv in customProps)
             {
                 propsRoot.Add(new XElement(cns + "property",
@@ -1000,6 +1094,10 @@ public static class MetadataProcessor
         return outputPath;
     }
 
+    /// <summary>
+    /// Microsoft Word/Excel/PowerPoint won't notice a newly added docProps/custom.xml unless it is
+    /// officially listed in TWO package manifests inside the ZIP: [Content_Types].xml and _rels/.rels!
+    /// </summary>
     private static void EnsureOfficeCustomPropRegistration(ZipArchive zip)
     {
         // 1. Register in [Content_Types].xml
@@ -1070,17 +1168,24 @@ public static class MetadataProcessor
     }
 
     // =========================================================================
-    // PNG tEXt & JPEG XMP CUSTOM TAG HELPERS
+    // 5. LOW-LEVEL PNG "tEXt" & JPEG "XMP" BINARY CHUNK HELPERS
     // =========================================================================
+
+    /// <summary>
+    /// Walks directly through a PNG file's binary chunks (Length + 4-letter Type + Data + 4-byte CRC)
+    /// to extract any "tEXt" key\0value notes stored inside the image!
+    /// </summary>
     private static List<(string Key, string Value)> ReadPngTextChunks(byte[] data)
     {
         var result = new List<(string, string)>();
+        // Every valid PNG begins with the magic signature bytes: 89 50 4E 47 ("\x89PNG")
         if (data.Length < 16 || data[0] != 0x89 || data[1] != 0x50 || data[2] != 0x4E || data[3] != 0x47)
             return result;
 
-        int pos = 8;
+        int pos = 8; // Skip the 8-byte PNG header
         while (pos + 12 <= data.Length)
         {
+            // PNG stores 4-byte chunk lengths in "big-endian" order (most significant byte first)
             uint len = ((uint)data[pos] << 24) | ((uint)data[pos + 1] << 16) | ((uint)data[pos + 2] << 8) | data[pos + 3];
             string type = Encoding.ASCII.GetString(data, pos + 4, 4);
             int dataStart = pos + 8;
@@ -1088,6 +1193,7 @@ public static class MetadataProcessor
 
             if (type == "tEXt" && len > 1)
             {
+                // Inside a tEXt chunk, a single zero byte (0x00) separates the Key name from the Value text
                 int nul = Array.IndexOf(data, (byte)0, dataStart, (int)len);
                 if (nul > dataStart)
                 {
@@ -1099,24 +1205,29 @@ public static class MetadataProcessor
             }
             else if (type == "IEND")
             {
-                break;
+                break; // Reached the official end of the PNG file
             }
 
-            pos = dataStart + (int)len + 4;
+            pos = dataStart + (int)len + 4; // Jump over payload + 4-byte CRC checksum
         }
         return result;
     }
 
+    /// <summary>
+    /// Scans a JPEG's header segments (marked by 0xFF 0xE1 "APP1") looking for Clementine's
+    /// custom XMP XML packet so custom JPEG tags round-trip cleanly across edits!
+    /// </summary>
     private static List<(string Key, string Value)> ReadJpegCustomXmpTags(byte[] data)
     {
         var result = new List<(string, string)>();
+        // Every valid JPEG starts with SOI ("Start Of Image"): FF D8
         if (data.Length < 4 || data[0] != 0xFF || data[1] != 0xD8) return result;
 
         int pos = 2;
         while (pos + 4 <= data.Length && data[pos] == 0xFF)
         {
             byte marker = data[pos + 1];
-            if (marker == 0xDA || marker == 0xD9) break; // SOS / EOI
+            if (marker == 0xDA || marker == 0xD9) break; // SOS (image pixel data starts) or EOI (end of image)
             if (marker == 0xFF) { pos++; continue; }
 
             int segLen = (data[pos + 2] << 8) | data[pos + 3];
@@ -1147,6 +1258,10 @@ public static class MetadataProcessor
         return result;
     }
 
+    /// <summary>
+    /// Inserts a fresh, standards-compliant Adobe XMP APP1 header right after FF D8 at the start
+    /// of a JPEG file (replacing any older Clementine XMP block) without re-compressing the pixels!
+    /// </summary>
     private static void InjectJpegCustomXmpTags(string jpegPath, IReadOnlyList<MetadataEntry> customEntries)
     {
         var data = File.ReadAllBytes(jpegPath);
@@ -1175,7 +1290,7 @@ public static class MetadataProcessor
 
         byte[] xmlBytes = Encoding.UTF8.GetBytes(xmpDoc.ToString(SaveOptions.DisableFormatting));
         int payloadLen = XmpApp1Header.Length + xmlBytes.Length;
-        if (payloadLen + 2 > ushort.MaxValue) return;
+        if (payloadLen + 2 > ushort.MaxValue) return; // JPEG APP1 segments cannot exceed 65,535 bytes
 
         using var ms = new MemoryStream(data.Length + payloadLen + 4);
         ms.Write(data, 0, 2); // SOI (FF D8)
@@ -1189,7 +1304,7 @@ public static class MetadataProcessor
         ms.Write(XmpApp1Header, 0, XmpApp1Header.Length);
         ms.Write(xmlBytes, 0, xmlBytes.Length);
 
-        // Copy remaining JPEG segments, skipping any prior Clementine XMP segment
+        // Copy all remaining JPEG segments, skipping any previous Clementine XMP block so tags never duplicate
         int pos = 2;
         while (pos + 4 <= data.Length && data[pos] == 0xFF)
         {
@@ -1212,6 +1327,7 @@ public static class MetadataProcessor
             pos += 2 + curLen;
         }
 
+        // Copy the rest of the compressed image pixel stream verbatim
         if (pos < data.Length)
             ms.Write(data, pos, data.Length - pos);
 
@@ -1227,7 +1343,7 @@ public static class MetadataProcessor
     }
 
     // =========================================================================
-    // HELPERS
+    // GENERAL HELPERS (FILE INFO, STRING ESCAPING, HIDDEN CLI CAPTURE, STA)
     // =========================================================================
     private static List<MetadataEntry> BuildFileInfoDetails(string filePath)
     {
@@ -1281,12 +1397,14 @@ public static class MetadataProcessor
         try { action(); } catch { }
     }
 
+    /// <summary>Writes a key/value note into a PNG's tEXt chunk table using WPF's query syntax.</summary>
     private static void TrySetPngText(BitmapMetadata meta, string keyword, string? val)
     {
         if (string.IsNullOrWhiteSpace(keyword) || string.IsNullOrWhiteSpace(val)) return;
         try { meta.SetQuery($"/tEXt/{{str={keyword}}}", val); } catch { }
     }
 
+    /// <summary>Removes characters that aren't allowed inside a PDF "/KeyName" identifier.</summary>
     private static string SanitizePdfName(string key)
     {
         var sb = new StringBuilder(key.Length);
@@ -1300,6 +1418,7 @@ public static class MetadataProcessor
         return sb.ToString();
     }
 
+    /// <summary>Finds the "=" separating key and value in FFmpeg's ffmetadata output, ignoring escaped "\=" characters.</summary>
     private static int FindUnescapedEquals(string s)
     {
         for (int i = 0; i < s.Length; i++)
@@ -1319,6 +1438,7 @@ public static class MetadataProcessor
     private static string UnescapePdfString(string s) =>
         s.Replace("\\(", "(").Replace("\\)", ")").Replace("\\\\", "\\");
 
+    /// <summary>Runs a quick read-only CLI inspection command invisibly and returns everything it printed.</summary>
     private static async Task<(string StdOut, string StdErr)> RunCaptureAsync(string exe, string[] args, CancellationToken ct)
     {
         var psi = new ProcessStartInfo
@@ -1341,6 +1461,7 @@ public static class MetadataProcessor
         return (await outTask, await errTask);
     }
 
+    /// <summary>Runs WPF BitmapEncoder/BitmapMetadata work on a dedicated background STA thread so the UI stays responsive.</summary>
     private static Task<T> RunOnStaAsync<T>(Func<T> action)
     {
         var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);

@@ -1,3 +1,30 @@
+// =============================================================================
+// Clementine — Radial drag-and-drop media converter and creative studio
+// Copyright (c) 2026 CARBERITE LLC
+// Licensed under the GNU General Public License v3.0 (GPL-3.0-only). See LICENSE.
+//
+// WHAT THIS FILE DOES:
+// PhotoEditEngine.cs is the "darkroom" behind Photo Studio.
+//
+// While PhotoEditorWindow.xaml.cs handles your mouse clicks and sliders, this
+// file does all the real pixel math. Both for the fast live preview AND for
+// rendering your final full-resolution saved image:
+//
+//   1. Loading & EXIF Auto-Rotation: 
+//		  Opens PNG/JPG/BMP/TIFF natively (and asks ImageMagick for help on
+//        HEIC/WebP/SVG), automatically spinning sideways phone photos upright
+//        using hidden EXIF tag #274.
+//   2. Color & Tone Math:
+//        Adjusts Brightness, Contrast, Saturation, Gamma (using a fast 256-entry
+//        cheat sheet), Warmth, and Grayscale pixel-by-pixel.
+//   3. Permanent Pixel-Level Redactions:
+//        Truly overwrites the hidden pixels with solid black, mosaic pixel blocks,
+//        or a 2-pass blur so sensitive info can NEVER be undone!
+//   4. Full-Resolution Export:
+//        Replays Transforms -> Color/Redactions -> vector Annotations -> Crop 
+//        onto the full-size image and saves cleanly.
+// =============================================================================
+
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -12,19 +39,22 @@ using Path = System.IO.Path;
 
 namespace Clementine;
 
+// Simple multiple-choice lists for Photo Studio's tabs, transforms, drawing tools, and redaction styles
 public enum PhotoEditTab { Crop, Adjust, Annotate, Redact }
 public enum ImageTransformOp { Rotate90Cw, Rotate90Ccw, FlipH, FlipV }
 public enum AnnotationKind { Pen, Arrow, Rect, Text }
 public enum RedactionKind { Blackout, Pixelate, Blur }
 
+/// <summary>Holds the 6 color/tone slider positions from the Adjust tab.</summary>
 public sealed record PhotoAdjustments(
     double Brightness = 0,   // -100 .. +100
     double Contrast = 0,     // -100 .. +100
     double Saturation = 0,   // -100 .. +100
-    double Gamma = 1.0,      // 0.30 .. 2.50
-    double Warmth = 0,       // -100 .. +100
+    double Gamma = 1.0,      // 0.30 .. 2.50 (1.0 = unchanged)
+    double Warmth = 0,       // -100 (cool blue) .. +100 (warm orange)
     bool Grayscale = false)
 {
+    /// <summary>True when every slider is sitting at neutral—lets us skip pixel math completely for speed!</summary>
     public bool IsIdentity =>
         Math.Abs(Brightness) < 0.01 &&
         Math.Abs(Contrast) < 0.01 &&
@@ -34,6 +64,7 @@ public sealed record PhotoAdjustments(
         !Grayscale;
 }
 
+/// <summary>One drawn markup (Pen line, Arrow, Box, or Text label) saved in 0.0..1.0 percentage coordinates.</summary>
 public sealed record PhotoAnnotation(
     AnnotationKind Kind,
     string ColorHex,
@@ -41,11 +72,13 @@ public sealed record PhotoAnnotation(
     IReadOnlyList<Point> NormalizedPoints,
     string? Text = null);
 
+/// <summary>One permanent privacy redaction box (Blackout, Pixelate, or Blur) in 0.0..1.0 percentage coordinates.</summary>
 public sealed record PhotoRedaction(
     RedactionKind Kind,
     Rect NormalizedRect,
     double Strength = 0.025);
 
+/// <summary>The complete "recipe card" returned by PhotoEditorWindow and executed at full resolution on save.</summary>
 public sealed record PhotoEditSpec(
     IReadOnlyList<ImageTransformOp> Transforms,
     Rect NormalizedCrop,
@@ -56,6 +89,10 @@ public sealed record PhotoEditSpec(
 
 public static class PhotoEditProcessor
 {
+    /// <summary>
+    /// Loads a photo into memory (optionally scaled down to maxDecodeDimension for snappy previews).
+    /// Tries Windows' built-in decoder first, then falls back to ImageMagick for HEIC / WebP / SVG.
+    /// </summary>
     public static async Task<BitmapSource?> LoadBitmapAsync(
         string imagePath,
         int? maxDecodeDimension,
@@ -74,6 +111,7 @@ public static class PhotoEditProcessor
             var args = new List<string> { imagePath, "-auto-orient" };
             if (maxDecodeDimension.HasValue)
             {
+                // The ">" tells ImageMagick: "Only shrink if bigger than maxDecodeDimension; never enlarge small images!"
                 args.AddRange(["-thumbnail", $"{maxDecodeDimension.Value}x{maxDecodeDimension.Value}>"]);
             }
             args.Add(tempPng);
@@ -91,81 +129,91 @@ public static class PhotoEditProcessor
         }
     }
 
+    /// <summary>
+    /// Reads an image straight into a clean, locked 96-DPI BGRA32 pixel grid
+    /// (4 bytes per pixel: Blue, Green, Red, Alpha) so every downstream filter works identically.
+    /// Reading all bytes into a MemoryStream also prevents Windows from locking the file on disk!
+    /// </summary>
     public static BitmapSource? TryLoadNative(string path, int? maxDecodeDimension)
-	{
-		try
-		{
-			var bytes = File.ReadAllBytes(path);
-			using var ms = new MemoryStream(bytes);
-			var decoder = BitmapDecoder.Create(ms, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
-			var frame = decoder.Frames[0];
+    {
+        try
+        {
+            var bytes = File.ReadAllBytes(path);
+            using var ms = new MemoryStream(bytes);
+            var decoder = BitmapDecoder.Create(ms, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
+            var frame = decoder.Frames[0];
 
-			BitmapSource source = ApplyExifOrientation(frame);
-			if (maxDecodeDimension.HasValue)
-			{
-				int maxSide = Math.Max(source.PixelWidth, source.PixelHeight);
-				if (maxSide > maxDecodeDimension.Value)
-				{
-					double scale = (double)maxDecodeDimension.Value / maxSide;
-					source = new TransformedBitmap(source, new ScaleTransform(scale, scale));
-				}
-			}
+            BitmapSource source = ApplyExifOrientation(frame);
+            if (maxDecodeDimension.HasValue)
+            {
+                int maxSide = Math.Max(source.PixelWidth, source.PixelHeight);
+                if (maxSide > maxDecodeDimension.Value)
+                {
+                    double scale = (double)maxDecodeDimension.Value / maxSide;
+                    source = new TransformedBitmap(source, new ScaleTransform(scale, scale));
+                }
+            }
 
-			var normalized = new FormatConvertedBitmap(source, PixelFormats.Bgra32, null, 0);
-			int w = normalized.PixelWidth;
-			int h = normalized.PixelHeight;
-			int stride = w * 4;
-			var pixels = new byte[stride * h];
-			normalized.CopyPixels(pixels, stride, 0);
+            var normalized = new FormatConvertedBitmap(source, PixelFormats.Bgra32, null, 0);
+            int w = normalized.PixelWidth;
+            int h = normalized.PixelHeight;
+            int stride = w * 4;
+            var pixels = new byte[stride * h];
+            normalized.CopyPixels(pixels, stride, 0);
 
-			var bmp = BitmapSource.Create(w, h, 96, 96, PixelFormats.Bgra32, null, pixels, stride);
-			bmp.Freeze();
-			return bmp;
-		}
-		catch
-		{
-			return null;
-		}
-	}
+            var bmp = BitmapSource.Create(w, h, 96, 96, PixelFormats.Bgra32, null, pixels, stride);
+            bmp.Freeze(); // Freezing makes the image safe to share across background and UI threads!
+            return bmp;
+        }
+        catch
+        {
+            return null;
+        }
+    }
 
-	public static BitmapSource ApplyExifOrientation(BitmapFrame frame)
-	{
-		ushort orientation = 1;
-		try
-		{
-			if (frame.Metadata is BitmapMetadata meta)
-			{
-				object? raw = null;
-				if (meta.ContainsQuery("/app1/ifd/{ushort=274}"))
-					raw = meta.GetQuery("/app1/ifd/{ushort=274}");
-				else if (meta.ContainsQuery("/ifd/{ushort=274}"))
-					raw = meta.GetQuery("/ifd/{ushort=274}");
+    /// <summary>
+    /// Smartphones often save portrait photos sideways and jot down a secret "Orientation" note
+    /// (EXIF Tag #274, numbers 1 through 8). This reads that tag and spins/flips the image right-side up!
+    /// </summary>
+    public static BitmapSource ApplyExifOrientation(BitmapFrame frame)
+    {
+        ushort orientation = 1;
+        try
+        {
+            if (frame.Metadata is BitmapMetadata meta)
+            {
+                object? raw = null;
+                if (meta.ContainsQuery("/app1/ifd/{ushort=274}"))
+                    raw = meta.GetQuery("/app1/ifd/{ushort=274}");
+                else if (meta.ContainsQuery("/ifd/{ushort=274}"))
+                    raw = meta.GetQuery("/ifd/{ushort=274}");
 
-				if (raw != null)
-					orientation = Convert.ToUInt16(raw);
-			}
-		}
-		catch { }
+                if (raw != null)
+                    orientation = Convert.ToUInt16(raw);
+            }
+        }
+        catch { }
 
-		Transform? tx = orientation switch
-		{
-			2 => new ScaleTransform(-1, 1),
-			3 => new RotateTransform(180),
-			4 => new ScaleTransform(1, -1),
-			5 => new TransformGroup { Children = [new ScaleTransform(-1, 1), new RotateTransform(270)] },
-			6 => new RotateTransform(90),
-			7 => new TransformGroup { Children = [new ScaleTransform(-1, 1), new RotateTransform(90)] },
-			8 => new RotateTransform(270),
-			_ => null
-		};
+        Transform? tx = orientation switch
+        {
+            2 => new ScaleTransform(-1, 1),
+            3 => new RotateTransform(180),
+            4 => new ScaleTransform(1, -1),
+            5 => new TransformGroup { Children = [new ScaleTransform(-1, 1), new RotateTransform(270)] },
+            6 => new RotateTransform(90),
+            7 => new TransformGroup { Children = [new ScaleTransform(-1, 1), new RotateTransform(90)] },
+            8 => new RotateTransform(270),
+            _ => null
+        };
 
-		if (tx == null) return frame;
+        if (tx == null) return frame;
 
-		var rotated = new TransformedBitmap(frame, tx);
-		rotated.Freeze();
-		return rotated;
-	}
+        var rotated = new TransformedBitmap(frame, tx);
+        rotated.Freeze();
+        return rotated;
+    }
 
+    /// <summary>Applies all user Rotate/Flip clicks in order and bakes them into a fresh 96-DPI BGRA32 bitmap.</summary>
     public static BitmapSource ApplyTransforms(BitmapSource source, IReadOnlyList<ImageTransformOp> ops)
     {
         if (ops.Count == 0) return source;
@@ -199,6 +247,7 @@ public static class PhotoEditProcessor
         return result;
     }
 
+    /// <summary>Copies pixels into a flat byte array, applies color sliders + permanent redactions, and wraps it back into a BitmapSource.</summary>
     public static BitmapSource ApplyAdjustmentsAndRedactions(
         BitmapSource orientedSource,
         PhotoAdjustments adjustments,
@@ -228,6 +277,7 @@ public static class PhotoEditProcessor
         return result;
     }
 
+    /// <summary>Moves a normalized (0..1) point to its new location after a 90° rotation or mirror flip.</summary>
     public static Point TransformNormalizedPoint(Point p, ImageTransformOp op) => op switch
     {
         ImageTransformOp.Rotate90Cw  => new Point(1.0 - p.Y, p.X),
@@ -237,6 +287,7 @@ public static class PhotoEditProcessor
         _                            => p
     };
 
+    /// <summary>Rotates or flips a normalized (0..1) rectangle by transforming its opposite corners.</summary>
     public static Rect TransformNormalizedRect(Rect r, ImageTransformOp op)
     {
         var p1 = TransformNormalizedPoint(new Point(r.Left, r.Top), op);
@@ -248,6 +299,11 @@ public static class PhotoEditProcessor
         return new Rect(minX, minY, Math.Max(0.01, maxX - minX), Math.Max(0.01, maxY - minY));
     }
 
+    /// <summary>
+    /// The full-resolution export pipeline!
+    /// Loads the original un-shrunk photo, replays Transforms -> Color &amp; Redactions -> Annotations -> Crop,
+    /// and saves directly as PNG/JPG (or encodes WebP/HEIC/TIFF via ImageMagick).
+    /// </summary>
     public static async Task<string> RenderAndSaveAsync(
         string inputPath,
         string outputPath,
@@ -268,6 +324,7 @@ public static class PhotoEditProcessor
 
         try
         {
+            // WPF's DrawingVisual & RenderTargetBitmap require a special "STA" (Single-Threaded Apartment) thread
             await RunOnStaAsync(() =>
             {
                 var oriented = ApplyTransforms(fullSource, spec.Transforms);
@@ -287,6 +344,7 @@ public static class PhotoEditProcessor
 
             ct.ThrowIfCancellationRequested();
 
+            // For non-native formats like WebP or HEIC, let ImageMagick encode our temporary PNG into the final file
             if (!nativeSave)
             {
                 var magick = EngineLocator.Find(EngineKind.ImageMagick);
@@ -321,6 +379,10 @@ public static class PhotoEditProcessor
         }
     }
 
+    /// <summary>
+    /// Stamps every Pen line, Box, Arrow, and Text badge cleanly onto the full-resolution photo
+    /// using WPF's DrawingVisual vector renderer so lines stay razor-sharp at any resolution!
+    /// </summary>
     private static BitmapSource RenderAnnotations(BitmapSource baseBitmap, IReadOnlyList<PhotoAnnotation> annotations)
     {
         if (annotations.Count == 0) return baseBitmap;
@@ -419,12 +481,14 @@ public static class PhotoEditProcessor
             }
         }
 
+        // Flatten our vector drawing + photo into a finished bitmap
         var rtb = new RenderTargetBitmap(w, h, 96, 96, PixelFormats.Pbgra32);
         rtb.Render(visual);
         rtb.Freeze();
         return rtb;
     }
 
+    /// <summary>Slices out the selected normalized rectangle from the bitmap (skipped if crop is still 100% full frame).</summary>
     private static BitmapSource ApplyCrop(BitmapSource source, Rect normalizedCrop)
     {
         if (normalizedCrop.X <= 0.001 && normalizedCrop.Y <= 0.001 &&
@@ -445,6 +509,13 @@ public static class PhotoEditProcessor
         return cropped;
     }
 
+    /// <summary>
+    /// Walks through every pixel (4 bytes at a time: Blue, Green, Red, Alpha) and tweaks its colors:
+    ///   - Gamma LUT: Pre-calculates all 256 possible power-curve answers once so we never call slow Math.Pow millions of times!
+    ///   - Contrast &amp; Brightness: Stretches colors away from middle gray (128) and shifts them brighter/darker.
+    ///   - Warmth: Boosts Red while cooling Blue (or vice versa for cool tones).
+    ///   - Saturation / Grayscale: Uses human-eye luminance weights (29.9% Red, 58.7% Green, 11.4% Blue).
+    /// </summary>
     private static void ApplyColorAdjustmentsInPlace(byte[] pixels, PhotoAdjustments adj)
     {
         double brightnessAdd = adj.Brightness * 1.5;
@@ -476,12 +547,12 @@ public static class PhotoEditProcessor
                 r = gammaLut[(int)r];
             }
 
-            // Brightness & contrast
+            // Brightness, contrast & warmth
             r = (r - 128.0) * contrastFactor + 128.0 + brightnessAdd + warmShift;
             g = (g - 128.0) * contrastFactor + 128.0 + brightnessAdd;
             b = (b - 128.0) * contrastFactor + 128.0 + brightnessAdd - warmShift;
 
-            // Saturation or Grayscale
+            // Saturation or Black & White Grayscale
             if (adj.Grayscale)
             {
                 double lum = 0.299 * r + 0.587 * g + 0.114 * b;
@@ -501,6 +572,13 @@ public static class PhotoEditProcessor
         }
     }
 
+    /// <summary>
+    /// Permanently destroys sensitive image pixels inside a redaction box:
+    ///   - Blackout: Paints every pixel solid black (0, 0, 0, 255).
+    ///   - Pixelate: Divides the box into chunky square tiles and fills each tile with its average color.
+    ///   - Blur:     Runs a fast 2-pass "separable box blur" (averages left-to-right, then top-to-bottom, twice!)
+    ///               which smears pixels smoothly without taking forever on large photos.
+    /// </summary>
     private static void ApplyRedactionInPlace(byte[] pixels, int w, int h, int stride, PhotoRedaction redaction)
     {
         int x0 = Math.Clamp((int)Math.Floor(redaction.NormalizedRect.Left * w), 0, w - 1);
@@ -512,6 +590,7 @@ public static class PhotoEditProcessor
         int rh = y1 - y0;
         if (rw <= 0 || rh <= 0) return;
 
+        // Style 1: Solid Blackout
         if (redaction.Kind == RedactionKind.Blackout)
         {
             for (int y = y0; y < y1; y++)
@@ -529,6 +608,7 @@ public static class PhotoEditProcessor
             return;
         }
 
+        // Style 2: Pixelate / Mosaic
         if (redaction.Kind == RedactionKind.Pixelate)
         {
             int block = Math.Max(8, (int)Math.Round(Math.Min(w, h) * redaction.Strength));
@@ -573,17 +653,18 @@ public static class PhotoEditProcessor
             return;
         }
 
-        // RedactionKind.Blur: fast 2-pass separable box blur on region
+        // Style 3: Heavy Blur (fast 2-pass separable box blur on just the selected rectangle)
         int radius = Math.Max(6, (int)Math.Round(Math.Min(w, h) * redaction.Strength * 0.8));
         var region = new byte[rw * rh * 4];
         var temp = new byte[rw * rh * 4];
 
+        // Copy out just the redacted box so we can blur it quickly in isolation
         for (int y = 0; y < rh; y++)
             Buffer.BlockCopy(pixels, (y0 + y) * stride + x0 * 4, region, y * rw * 4, rw * 4);
 
         for (int pass = 0; pass < 2; pass++)
         {
-            // Horizontal pass
+            // Horizontal pass (smears neighbors left & right)
             for (int y = 0; y < rh; y++)
             {
                 int rowOff = y * rw * 4;
@@ -608,7 +689,7 @@ public static class PhotoEditProcessor
                 }
             }
 
-            // Vertical pass
+            // Vertical pass (smears neighbors up & down)
             for (int x = 0; x < rw; x++)
             {
                 for (int y = 0; y < rh; y++)
@@ -633,10 +714,12 @@ public static class PhotoEditProcessor
             }
         }
 
+        // Copy the permanently blurred pixels back into the main photo buffer
         for (int y = 0; y < rh; y++)
             Buffer.BlockCopy(region, y * rw * 4, pixels, (y0 + y) * stride + x0 * 4, rw * 4);
     }
 
+    /// <summary>Rotates a 2D direction vector by an angle in radians (used to angle the two arrowhead wings).</summary>
     private static Vector RotateVec(Vector v, double radians)
     {
         double cos = Math.Cos(radians);
@@ -644,6 +727,11 @@ public static class PhotoEditProcessor
         return new Vector(v.X * cos - v.Y * sin, v.X * sin + v.Y * cos);
     }
 
+    /// <summary>
+    /// Runs a piece of WPF drawing code on a dedicated background "STA" thread
+    /// (Single-Threaded Apartment — required by Windows for WPF graphics rendering)
+    /// so exporting a huge photo never freezes the main UI!
+    /// </summary>
     private static Task<T> RunOnStaAsync<T>(Func<T> action)
     {
         var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);

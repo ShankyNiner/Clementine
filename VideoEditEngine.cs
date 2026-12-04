@@ -1,4 +1,31 @@
-﻿using System;
+﻿// =============================================================================
+// Clementine — Radial drag-and-drop media converter and creative studio
+// Copyright (c) 2026 CARBERITE LLC
+// Licensed under the GNU General Public License v3.0 (GPL-3.0-only). See LICENSE.
+//
+// WHAT THIS FILE DOES:
+// VideoEditEngine.cs uses FFMPEG to apply edits made by users in Video Studio.
+//
+// It does all the heavy lifting and exporting:
+//
+//   1. Probing (ProbeAsync):
+//		  Peeks inside any video to learn its duration, width/height, audio codec,
+//		  AND whether a smartphone recorded it sideways with a hidden rotation
+//		  matrix (so display width & height are flipped).
+//   2. Frame Extraction (ExtractFrameAsync):
+//		  Grabs a single PNG snapshot at any timestamp whenever Windows' native
+//		  MediaElement can't play a rare codec.
+//   3. Even-Pixel Crop Math (ComputeEvenCropPixels):
+//		  H.264/HEVC encoders refuse odd dimensions like 1081x719, so we round
+//		  crop boxes neatly to even pixels.
+//   4. Smart Segment Export (ExportSegmentAsync):
+//		  Uses fast lossless stream copying ("-c:v copy") whenever possible,
+//		  automatically falls back to AAC audio if an MP4 contains
+//		  Windows-unfriendly PCM audio, and builds FFmpeg transpose/crop filter
+//		  chains whenever you rotate or crop.
+// =============================================================================
+
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -14,18 +41,21 @@ namespace Clementine;
 
 public enum VideoEditTab { TrimSplit, Crop }
 
+/// <summary>Technical facts FFmpeg discovered about a video file before opening Video Studio.</summary>
 public sealed record VideoMetadata(
     double DurationSeconds,
-    int Width,
-    int Height,
-    int RotationCw = 0,
-    int CodedWidth = 0,
-    int CodedHeight = 0,
+    int Width,                       // Upright display width (swapped if RotationCw is 90° or 270°)
+    int Height,                      // Upright display height
+    int RotationCw = 0,              // Hidden clockwise phone rotation tag (0, 90, 180, or 270)
+    int CodedWidth = 0,              // Raw stored sensor width before rotation
+    int CodedHeight = 0,             // Raw stored sensor height before rotation
     bool HasProbedDimensions = false,
-    string AudioCodec = "");
+    string AudioCodec = "");         // e.g. "aac", "mp3", "pcm_s16le", "opus"
 
+/// <summary>One start-to-end clip slice (in seconds) that will be exported as its own video file.</summary>
 public sealed record VideoSegment(double StartSeconds, double EndSeconds);
 
+/// <summary>The complete video editing recipe passed from VideoEditorWindow to ConversionService.</summary>
 public sealed record VideoEditSpec(
     IReadOnlyList<VideoSegment> Segments,
     Rect NormalizedCrop,
@@ -44,6 +74,11 @@ public sealed record VideoEditSpec(
 
 public static class VideoEditProcessor
 {
+    // -------------------------------------------------------------------------
+    // REGEX DETECTIVES (PATTERN FINDERS)
+    // When we run "ffmpeg -i video.mp4", FFmpeg prints a summary of every track
+    // to stderr. These 5 patterns pull out the exact numbers we need!
+    // -------------------------------------------------------------------------
     private static readonly Regex DurationRegex = new(
         @"Duration:\s*(\d{2}):(\d{2}):(\d{2}(?:\.\d+)?)",
         RegexOptions.Compiled);
@@ -65,6 +100,10 @@ public static class VideoEditProcessor
         @"^\s*rotate\s*:\s*([+-]?\d+(?:\.\d+)?)\s*$",
         RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.Multiline);
 
+    /// <summary>
+    /// Runs a quick hidden "ffmpeg -i" inspection to read duration, display width/height,
+    /// phone rotation angle, and audio codec without touching or modifying the video.
+    /// </summary>
     public static async Task<VideoMetadata> ProbeAsync(string videoPath, CancellationToken ct)
     {
         var ffmpeg = EngineLocator.Find(EngineKind.Ffmpeg);
@@ -101,6 +140,7 @@ public static class VideoEditProcessor
             duration = h * 3600.0 + m * 60.0 + s;
         }
 
+        // Focus specifically on the primary video track (ignoring thumbnail cover art streams!)
         string videoBlock = ExtractPrimaryVideoStreamBlock(stderr);
         string parseTarget = string.IsNullOrEmpty(videoBlock) ? stderr : videoBlock;
 
@@ -133,12 +173,14 @@ public static class VideoEditProcessor
         codedW = Math.Max(2, codedW);
         codedH = Math.Max(2, codedH);
 
+        // If rotated 90° or 270°, swap width and height so the preview matches how the video actually looks!
         int displayW = rotationCw is 90 or 270 ? codedH : codedW;
         int displayH = rotationCw is 90 or 270 ? codedW : codedH;
 
         return new VideoMetadata(duration, displayW, displayH, rotationCw, codedW, codedH, hasProbedDims, audioCodec);
     }
 
+    /// <summary>Extracts only the text lines belonging to the main Video stream (skipping embedded cover-art pictures).</summary>
     private static string ExtractPrimaryVideoStreamBlock(string stderr)
     {
         var matches = Regex.Matches(stderr, @"(?m)^\s*Stream #\d+:\d+.*$");
@@ -155,6 +197,10 @@ public static class VideoEditProcessor
         return string.Empty;
     }
 
+    /// <summary>
+    /// Reads rotation metadata in clockwise degrees (0, 90, 180, or 270).
+    /// Note: FFmpeg's Display Matrix reports counter-clockwise angles, so we negate it ("-ccwAngle") to convert to clockwise!
+    /// </summary>
     private static int ParseRotationCw(string text)
     {
         var dmMatch = DisplayMatrixRegex.Match(text);
@@ -172,6 +218,7 @@ public static class VideoEditProcessor
         return 0;
     }
 
+    /// <summary>Snaps any rotation angle cleanly to the nearest 90° step (0, 90, 180, or 270).</summary>
     private static int NormalizeRightAngle(double degrees)
     {
         int snapped = ((int)Math.Round(degrees / 90.0) * 90) % 360;
@@ -179,6 +226,7 @@ public static class VideoEditProcessor
         return snapped;
     }
 
+    /// <summary>Grabs one fast scaled preview frame (max 960px wide) at "seconds" for FFmpeg fallback scrubbing.</summary>
     public static async Task<BitmapImage?> ExtractFrameAsync(
         string videoPath,
         double seconds,
@@ -225,6 +273,7 @@ public static class VideoEditProcessor
         }
     }
 
+    /// <summary>Rotates the normalized (0..1) crop box along with the video whenever the user clicks Rotate L / Rotate R.</summary>
     public static Rect TransformNormalizedCrop(Rect r, int deltaCw)
     {
         int step = ((deltaCw % 360) + 360) % 360;
@@ -247,6 +296,10 @@ public static class VideoEditProcessor
         return new Rect(minX, minY, Math.Max(0.01, maxX - minX), Math.Max(0.01, maxY - minY));
     }
 
+    /// <summary>
+    /// Converts a percentage crop box into exact pixel coordinates (X, Y, W, H), rounding Width and Height
+    /// down to even numbers ("(w / 2) * 2") because H.264/yuv420p video encoders require even dimensions!
+    /// </summary>
     public static (int X, int Y, int W, int H) ComputeEvenCropPixels(Rect normCrop, int srcW, int srcH)
     {
         int x = Math.Clamp((int)Math.Round(normCrop.X * srcW), 0, Math.Max(0, srcW - 2));
@@ -262,6 +315,7 @@ public static class VideoEditProcessor
         return (x, y, w, h);
     }
 
+    /// <summary>Picks the right output file extension based on the chosen video preset and whether edits require re-encoding.</summary>
     public static string ResolveOutputExtension(string inputPath, VideoEditSpec spec)
     {
         var preset = MediaExportPresets.GetVideoPreset(spec.VideoPreset);
@@ -275,6 +329,14 @@ public static class VideoEditProcessor
         return string.IsNullOrWhiteSpace(rawExt) ? "mp4" : rawExt;
     }
 
+    /// <summary>
+    /// Builds the FFmpeg "-vf" video filter chain for user rotation and/or cropping:
+    ///   - 90° clockwise         -> "transpose=1"
+    ///   - 180° upside down      -> "hflip,vflip"
+    ///   - 270° (90° counter-cw) -> "transpose=2"
+    ///   - Crop box              -> "crop=W:H:X:Y"
+    /// Returns null if neither rotation nor crop is active (allowing instant Fast Copy!).
+    /// </summary>
     public static string? BuildVideoFilter(VideoEditSpec spec)
     {
         var filters = new List<string>();
@@ -296,6 +358,11 @@ public static class VideoEditProcessor
         return filters.Count > 0 ? string.Join(",", filters) : null;
     }
 
+    /// <summary>
+    /// Renders one VideoSegment to disk using FFmpeg.
+    /// If Fast Copy is active and fails on an unusual audio stream, automatically retries once
+    /// converting just the audio track to AAC 256k so the export still succeeds!
+    /// </summary>
     public static async Task<string> ExportSegmentAsync(
         string inputPath,
         string outPath,
@@ -318,7 +385,7 @@ public static class VideoEditProcessor
                 ? MediaExportPresets.GetVideoPreset(VideoExportPresetId.Mp4H264)
                 : MediaExportPresets.GetVideoPreset(spec.VideoPreset));
 
-        // Probe audio codec if caller did not supply one (prevents ipcm-in-MP4 on WMP)
+        // Probe audio codec if caller did not supply one (prevents ipcm-in-MP4 silence/errors in Windows Media Player)
         string srcAudioCodec = spec.SourceAudioCodec;
         if (string.IsNullOrEmpty(srcAudioCodec) && canCopyVideo && spec.AudioEncoder == AudioEncoderId.Auto)
         {
@@ -330,11 +397,11 @@ public static class VideoEditProcessor
             var args = new List<string>
             {
                 "-y", "-hide_banner", "-loglevel", "error",
-                "-ss", startStr,
+                "-ss", startStr, // Jump right to the clip's start timestamp
                 "-i", inputPath,
-                "-t", durStr,
-                "-map", "0:v:0",
-                "-map", "0:a?"
+                "-t", durStr,    // Stop after the exact clip duration
+                "-map", "0:v:0", // Keep primary video stream
+                "-map", "0:a?"   // Keep audio stream if one exists ("?" means optional so silent videos don't fail)
             };
 
             if (vf != null)
@@ -345,6 +412,7 @@ public static class VideoEditProcessor
             // Video encoder arguments
             if (canCopyVideo)
             {
+                // "-avoid_negative_ts make_zero" keeps trimmed clips starting cleanly at 00:00 in all players
                 args.AddRange(["-c:v", "copy", "-avoid_negative_ts", "make_zero"]);
             }
             else
@@ -386,6 +454,7 @@ public static class VideoEditProcessor
 
         var res = await ProcessRunner.RunAsync(ffmpeg, BuildArgs(forceAacFallback: false), settings, ct);
 
+        // Automatic fallback retry with safe AAC audio if stream-copying the audio track failed
         if ((res.ExitCode != 0 || !File.Exists(outPath)) && canCopyVideo && spec.AudioEncoder == AudioEncoderId.Auto)
         {
             res = await ProcessRunner.RunAsync(ffmpeg, BuildArgs(forceAacFallback: true), settings, ct);
@@ -397,6 +466,7 @@ public static class VideoEditProcessor
         return outPath;
     }
 
+    /// <summary>Formats seconds as a clean timecode like "01:23.45" (or "1:02:03.45" for hour-long videos).</summary>
     public static string FormatTime(double seconds)
     {
         if (double.IsNaN(seconds) || seconds < 0) seconds = 0;

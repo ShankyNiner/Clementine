@@ -1,3 +1,35 @@
+// =============================================================================
+// Clementine — Radial drag-and-drop media converter and creative studio
+// Copyright (c) 2026 CARBERITE LLC
+// Licensed under the GNU General Public License v3.0 (GPL-3.0-only). See LICENSE.
+//
+// WHAT THIS FILE DOES:
+// VideoEditorWindow.xaml.cs is the UX handler and main orchestrator for Video Studio.
+//
+// To keep things lightweight, it doesn't handle any of the edits itself. Instead,
+// it lets you visually:
+//
+//   - Play   - Scrub   - Trim   - Add orange split cuts - Rotate 90°
+//   - Crop the video frame   - Pick export-type & encoding formats
+//
+// Then, when you click "Export Video", it hands a clean VideoEditSpec recipe of all
+// your changes back to ConversionService & VideoEditEngine to render and export.
+//
+// COMPATIBILITY METHODS INSIDE THIS FILE:
+//
+//   1. Automatic Phone Rotation Fix:
+//		  Vertical smartphone videos are often stored sideways with a hidden rotation
+//		  tag. WPF's MediaElement ignores that tag, so we read it with FFmpeg first
+//		  and rotate the preview upright automatically.
+//   2. Fallback Frame Scrubbing:
+//		  If Windows' MediaElement fails on a rare codec (like VP9/AV1 in MKV),
+//		  we seamlessly switch to grabbing live preview frames from FFmpeg every
+//		  90ms as you scrub the timeline.
+//   3. Smart Format Compatibility:
+//		  Changing the Video file-type/codec preset automatically filters the
+//		  Audio dropdown so you can never pick an impossible container/audio pair.
+// =============================================================================
+
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -15,38 +47,43 @@ namespace Clementine;
 
 public partial class VideoEditorWindow : Window
 {
+    /// <summary>Tracks which piece of the timeline bar the user is currently dragging.</summary>
     private enum TimelineDragTarget { None, Playhead, InHandle, OutHandle }
+
+    /// <summary>Tracks which corner, edge, or interior of the video crop box the user grabbed.</summary>
     private enum CropDragHandle { None, Move, New, N, S, E, W, NW, NE, SW, SE }
 
-    private const double TimelinePadX = 12;
+    private const double TimelinePadX = 12; // Left & right margin inside TimelineCanvas so handles aren't clipped
 
     private readonly string _videoPath;
     private readonly AppSettings _settings;
     private readonly CancellationTokenSource _cts = new();
-    private readonly DispatcherTimer _playbackTimer;
-    private readonly DispatcherTimer _fallbackScrubDebounce;
+    private readonly DispatcherTimer _playbackTimer;         // Ticks 25x per second (40ms) to move the white playhead smoothly
+    private readonly DispatcherTimer _fallbackScrubDebounce; // Waits 90ms after scrubbing before asking FFmpeg for a still frame
 
     private VideoEditTab _activeTab;
     private double _durationSec;
 
-    private int _baseDisplayWidth = 1280;
-    private int _baseDisplayHeight = 720;
-    private bool _hasProbedDimensions;
-    private int _srcWidth = 1280;
-    private int _srcHeight = 720;
-    private int _probedRotationCw;
-    private int _userRotationCw;
-    private string _sourceAudioCodec = string.Empty;
+    // Video dimensions & rotation tracking
+    private int _baseDisplayWidth = 1280;   // Upright video width before any manual Rotate clicks
+    private int _baseDisplayHeight = 720;   // Upright video height before any manual Rotate clicks
+    private bool _hasProbedDimensions;      // True if FFmpeg successfully probed the real width & height
+    private int _srcWidth = 1280;           // Effective display width AFTER manual user rotation
+    private int _srcHeight = 720;           // Effective display height AFTER manual user rotation
+    private int _probedRotationCw;          // Hidden rotation tag baked into phone videos (0, 90, 180, or 270)
+    private int _userRotationCw;            // Extra rotation added by the user clicking Rotate L / Rotate R
+    private string _sourceAudioCodec = string.Empty; // Detected audio codec (used to warn about PCM-in-MP4)
 
+    // Timeline selection & orange split cut timestamps (all in seconds)
     private double _inSec;
     private double _outSec;
     private double _playheadSec;
     private readonly List<double> _splitPoints = new();
 
     private bool _isPlaying;
-    private bool _useFallbackFrames;
-    private bool _updatingExportCombos;
-    private CancellationTokenSource? _frameGrabCts;
+    private bool _useFallbackFrames;    // True when MediaElement couldn't decode the video and FFmpeg took over
+    private bool _updatingExportCombos; // Prevents dropdown refresh code from triggering recursive events
+    private CancellationTokenSource? _frameGrabCts; // Cancels an older FFmpeg frame grab if the user scrubs again
 
     private VideoExportPresetId _selectedVideoPreset = VideoExportPresetId.FastCopy;
     private AudioEncoderId _selectedAudioEncoder = AudioEncoderId.Auto;
@@ -54,7 +91,7 @@ public partial class VideoEditorWindow : Window
     // Timeline drag state
     private TimelineDragTarget _timelineDrag = TimelineDragTarget.None;
 
-    // Crop state
+    // Crop state (stored in 0.0..1.0 normalized percentages so resizing the window never shifts the box!)
     private Rect _cropNorm = new(0, 0, 1, 1);
     private double? _lockedAspect;
     private bool _isCropping;
@@ -89,6 +126,10 @@ public partial class VideoEditorWindow : Window
         Closed += (_, _) => Cleanup();
     }
 
+    /// <summary>
+    /// Opens Video Studio as a modal window and returns the complete VideoEditSpec recipe
+    /// when the user clicks "Export Video" (or null if they clicked Cancel).
+    /// </summary>
     public static VideoEditSpec? ShowEditor(string videoPath, VideoEditTab initialTab, AppSettings settings)
     {
         var win = new VideoEditorWindow(videoPath, initialTab, settings);
@@ -121,6 +162,10 @@ public partial class VideoEditorWindow : Window
         return null;
     }
 
+    /// <summary>
+    /// Probes the video's duration, resolution, rotation metadata, and audio codec with FFmpeg,
+    /// then primes WPF's MediaElement to display the very first frame paused on screen.
+    /// </summary>
     private async Task InitializeVideoAsync()
     {
         try
@@ -144,6 +189,7 @@ public partial class VideoEditorWindow : Window
             UpdateCropReadout();
             UpdateSummaryAndTimeline();
 
+            // Calling Play() then immediately Pause() forces WPF's MediaElement to decode and show Frame 0
             VideoPlayer.Source = new Uri(_videoPath, UriKind.Absolute);
             VideoPlayer.Play();
             VideoPlayer.Pause();
@@ -152,6 +198,7 @@ public partial class VideoEditorWindow : Window
         catch (OperationCanceledException) { }
     }
 
+    /// <summary>Fires once Windows' native MediaElement finishes opening the video file.</summary>
     private void OnMediaOpened(object sender, RoutedEventArgs e)
     {
         if (VideoPlayer.NaturalDuration.HasTimeSpan && VideoPlayer.NaturalDuration.TimeSpan.TotalSeconds > 0.05)
@@ -181,6 +228,10 @@ public partial class VideoEditorWindow : Window
         UpdateSummaryAndTimeline();
     }
 
+    /// <summary>
+    /// Safety net: if Windows doesn't have a built-in codec for this video (e.g. certain MKV/WebM/ProRes files),
+    /// seamlessly switch to FFmpeg Frame-Scrub Preview Mode instead of showing a blank black screen!
+    /// </summary>
     private async void OnMediaFailed(object? sender, ExceptionRoutedEventArgs e)
     {
         _useFallbackFrames = true;
@@ -201,6 +252,7 @@ public partial class VideoEditorWindow : Window
         SeekTo(_inSec);
     }
 
+    /// <summary>Asks FFmpeg to decode one crisp preview frame at the current scrub timestamp (canceling any older request).</summary>
     private async Task GrabFallbackFrameAsync(double sec)
     {
         if (!_useFallbackFrames) return;
@@ -245,6 +297,7 @@ public partial class VideoEditorWindow : Window
         return string.IsNullOrWhiteSpace(rawExt) ? "mp4" : rawExt;
     }
 
+    /// <summary>Refills the Audio dropdown with only the codecs that fit inside the chosen video container.</summary>
     private void PopulateCompatibleAudioEncoders(bool preserveSelection)
     {
         _updatingExportCombos = true;
@@ -290,6 +343,10 @@ public partial class VideoEditorWindow : Window
         }
     }
 
+    /// <summary>
+    /// Updates the small bottom hint line so the user always knows whether their export will be
+    /// an instant lossless Fast Copy or an H.264/AAC re-encode (required whenever Crop or Rotate is used).
+    /// </summary>
     private void UpdateExportHint()
     {
         bool hasCrop = HasActiveCrop();
@@ -335,6 +392,8 @@ public partial class VideoEditorWindow : Window
 
     // =========================================================================
     // ORIENTATION / ROTATE
+    // Keeps native MediaElement, FFmpeg fallback frames, crop box, and the
+    // rotation badge all synced when you spin a video 90° left or right!
     // =========================================================================
     private bool HasUserRotation() => (_userRotationCw % 360) != 0;
 
@@ -344,12 +403,14 @@ public partial class VideoEditorWindow : Window
         _srcWidth = userSwapped ? _baseDisplayHeight : _baseDisplayWidth;
         _srcHeight = userSwapped ? _baseDisplayWidth : _baseDisplayHeight;
 
+        // WPF's MediaElement ignores phone metadata rotation, so apply (probed + user) rotation.
         int playerRot = (_probedRotationCw + _userRotationCw) % 360;
         VideoPlayer.LayoutTransform = playerRot != 0
             ? new RotateTransform(playerRot)
             : Transform.Identity;
         VideoPlayer.InvalidateMeasure();
 
+        // FFmpeg already auto-rotates extracted fallback frames, so only apply the extra user rotation!
         FallbackFrameImage.LayoutTransform = _userRotationCw != 0
             ? new RotateTransform(_userRotationCw)
             : Transform.Identity;
@@ -379,6 +440,7 @@ public partial class VideoEditorWindow : Window
 
     private void ApplyUserRotation(int deltaCw)
     {
+        // Double-modulo wraps negative turns (like 0 - 90) cleanly into 270°
         _userRotationCw = ((_userRotationCw + deltaCw) % 360 + 360) % 360;
         _cropNorm = VideoEditProcessor.TransformNormalizedCrop(_cropNorm, deltaCw);
 
@@ -437,6 +499,7 @@ public partial class VideoEditorWindow : Window
         RedrawCropOverlay();
     }
 
+    /// <summary>Scales VideoStage to fit cleanly inside the viewport while preserving exact video aspect ratio.</summary>
     private void FitStageToContainer()
     {
         if (_srcWidth <= 0 || _srcHeight <= 0) return;
@@ -454,7 +517,7 @@ public partial class VideoEditorWindow : Window
     }
 
     // =========================================================================
-    // PLAYBACK & TRANSPORT
+    // PLAYBACK & TRANSPORT (PLAY, PAUSE, SEEK, IN/OUT, SPLIT CUTS)
     // =========================================================================
     private void OnPlayPauseClick(object sender, RoutedEventArgs e)
     {
@@ -465,6 +528,7 @@ public partial class VideoEditorWindow : Window
 
     private void StartPlayback()
     {
+        // If playhead is outside the trimmed In..Out window (or right at the end), jump back to In first
         if (_playheadSec < _inSec || _playheadSec >= _outSec - 0.05)
         {
             SeekTo(_inSec);
@@ -483,6 +547,7 @@ public partial class VideoEditorWindow : Window
         PlayPauseBtn.Content = "\u25B6 Play";
     }
 
+    /// <summary>Runs every 40ms during playback to slide the white playhead and auto-stop at your Out handle.</summary>
     private void OnPlaybackTick(object? sender, EventArgs e)
     {
         if (!_isPlaying || _useFallbackFrames) return;
@@ -505,6 +570,7 @@ public partial class VideoEditorWindow : Window
         }
         else
         {
+            // In FFmpeg fallback mode, wait 90ms after the cursor slows down before decoding a frame
             _fallbackScrubDebounce.Stop();
             _fallbackScrubDebounce.Start();
         }
@@ -530,6 +596,7 @@ public partial class VideoEditorWindow : Window
         UpdateSummaryAndTimeline();
     }
 
+    /// <summary>Drops an orange scissor split cut at the playhead (ignoring cuts too close to edges or another cut).</summary>
     private void OnAddSplitClick(object sender, RoutedEventArgs e)
     {
         if (_playheadSec <= _inSec + 0.15 || _playheadSec >= _outSec - 0.15) return;
@@ -545,11 +612,16 @@ public partial class VideoEditorWindow : Window
         UpdateSummaryAndTimeline();
     }
 
+    /// <summary>Deletes any orange split cuts that got left outside after you tightened the In or Out handle.</summary>
     private void PruneOutOfRangeSplits()
     {
         _splitPoints.RemoveAll(s => s <= _inSec + 0.15 || s >= _outSec - 0.15);
     }
 
+    /// <summary>
+    /// Slices the [In .. Out] range at every orange split marker into a neat list of VideoSegments.
+    /// For example, In=0s, Split=10s, Out=25s produces 2 segments: [0s..10s] and [10s..25s].
+    /// </summary>
     private List<VideoSegment> BuildSegments()
     {
         var result = new List<VideoSegment>();
@@ -575,6 +647,7 @@ public partial class VideoEditorWindow : Window
 
     // =========================================================================
     // TIMELINE INTERACTION & DRAWING
+    // Converts smoothly between video time (seconds) and screen X pixels!
     // =========================================================================
     private double TimeToX(double sec)
     {
@@ -600,6 +673,7 @@ public partial class VideoEditorWindow : Window
         double inX = TimeToX(_inSec);
         double outX = TimeToX(_outSec);
 
+        // Clicked within 10px of a teal bracket -> drag that trim handle; otherwise scrub the playhead!
         if (Math.Abs(x - inX) <= 10)
             _timelineDrag = TimelineDragTarget.InHandle;
         else if (Math.Abs(x - outX) <= 10)
@@ -614,6 +688,7 @@ public partial class VideoEditorWindow : Window
         TimelineCanvas.CaptureMouse();
     }
 
+    /// <summary>Right-clicking near any orange dashed split cut deletes that cut immediately.</summary>
     private void OnTimelineRightClick(object sender, MouseButtonEventArgs e)
     {
         if (_splitPoints.Count == 0 || _durationSec <= 0) return;
@@ -710,6 +785,7 @@ public partial class VideoEditorWindow : Window
         UpdateTimecodeAndTimeline();
     }
 
+    /// <summary>Paints the dark track bar, highlighted teal keep-range, orange split cuts, teal end handles, and white playhead needle.</summary>
     private void DrawTimeline()
     {
         TimelineCanvas.Children.Clear();
@@ -742,6 +818,7 @@ public partial class VideoEditorWindow : Window
         double outX = TimeToX(_outSec);
         double playX = TimeToX(_playheadSec);
 
+        // Teal shaded window representing the trimmed selection we will keep
         var active = new Rectangle
         {
             Width = Math.Max(2, outX - inX),
@@ -754,6 +831,7 @@ public partial class VideoEditorWindow : Window
         Canvas.SetTop(active, barY);
         TimelineCanvas.Children.Add(active);
 
+        // Orange dashed vertical lines for each Split cut point
         foreach (var cut in _splitPoints)
         {
             double cx = TimeToX(cut);
@@ -767,9 +845,11 @@ public partial class VideoEditorWindow : Window
             });
         }
 
+        // Left & right draggable teal trim brackets
         DrawRangeHandle(inX, barY, barH, isStart: true);
         DrawRangeHandle(outX, barY, barH, isStart: false);
 
+        // White vertical playhead needle with a downward-pointing triangle cap
         TimelineCanvas.Children.Add(new Line
         {
             X1 = playX, X2 = playX,
@@ -986,6 +1066,7 @@ public partial class VideoEditorWindow : Window
         CropDimsText.Text = $"Output: {cw} x {ch} px";
     }
 
+    /// <summary>Draws the dimmed outer mask, rule-of-thirds grid, teal border, and 8 grab handles (or a subtle dashed reminder in Trim mode).</summary>
     private void RedrawCropOverlay()
     {
         CropOverlayCanvas.Children.Clear();
@@ -1094,6 +1175,7 @@ public partial class VideoEditorWindow : Window
         Close();
     }
 
+    /// <summary>Stops timers, cancels background FFmpeg frame grabs, and releases the MediaElement file handle cleanly.</summary>
     private void Cleanup()
     {
         _playbackTimer.Stop();

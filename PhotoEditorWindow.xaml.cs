@@ -1,4 +1,28 @@
-﻿using System;
+﻿// =============================================================================
+// Clementine — Radial drag-and-drop media converter and creative studio
+// Copyright (c) 2026 CARBERITE LLC
+// Licensed under the GNU General Public License v3.0 (GPL-3.0-only). See LICENSE.
+//
+// WHAT THIS FILE DOES:
+// PhotoEditorWindow.xaml.cs is the interactive desk inside Photo Studio.
+//
+// Instead of editing a giant 24-megapixel photo directly and tanking performance,
+// Photo Studio uses two optimization methods:
+//
+//   1. Fast Preview Copy: 
+//        Loads a ~960px preview so sliders, rotations, and pixelation update 
+//        almost instantly while you work.
+//   2. Percentage ("Normalized") Coordinates (0.0 to 1.0):
+//        Every crop box, arrow, pen line, text label, and redaction box is saved
+//        as percentages (e.g. "0.50 = halfway across") instead of raw screen
+//        pixels. That way:
+//
+//          - Resizing the studio window keeps every drawing locked in place.
+//          - When you click "Apply & Save", PhotoEditEngine.cs replays your exact
+//            changes onto the ORIGINAL full-resolution photo all at once.
+// =============================================================================
+
+using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
@@ -17,12 +41,15 @@ namespace Clementine;
 
 public partial class PhotoEditorWindow : Window
 {
+    /// <summary>Which edge, corner, or area of the crop box the user grabbed with the mouse.</summary>
     private enum CropDragHandle { None, Move, New, N, S, E, W, NW, NE, SW, SE }
 
+    /// <summary>A saved "Polaroid snapshot" of all annotations and redactions for Undo/Redo.</summary>
     private sealed record UndoSnapshot(
         List<PhotoAnnotation> Annotations,
         List<PhotoRedaction> Redactions);
 
+    // The 7 clickable marker colors shown in the Annotate tab
     private static readonly string[] SwatchHexes =
     [
         "#FF4D4F", "#FF8A2B", "#F5D042", "#9ECE6A", "#40C4D6", "#FFFFFF", "#0B0D12"
@@ -30,18 +57,18 @@ public partial class PhotoEditorWindow : Window
 
     private readonly string _imagePath;
     private readonly AppSettings _settings;
-    private readonly CancellationTokenSource _loadCts = new();
-    private readonly DispatcherTimer _adjustDebounce;
+    private readonly CancellationTokenSource _loadCts = new(); // Cancels image loading if user closes the window early
+    private readonly DispatcherTimer _adjustDebounce;          // 25ms pause timer so dragging sliders stays silky smooth
 
-    private BitmapSource? _rawPreview;
-    private BitmapSource? _orientedPreview;
-    private int _origPixelWidth;
-    private int _origPixelHeight;
+    private BitmapSource? _rawPreview;      // Original ~960px preview before rotations/flips
+    private BitmapSource? _orientedPreview; // Preview AFTER rotations/flips (used as input for color & redactions)
+    private int _origPixelWidth;            // Full-resolution photo width (for accurate "Output: W x H px" readout)
+    private int _origPixelHeight;           // Full-resolution photo height
 
     private PhotoEditTab _activeTab;
-    private readonly List<ImageTransformOp> _transforms = new();
-    private Rect _cropNorm = new(0, 0, 1, 1);
-    private double? _lockedAspect; // width / height in pixels
+    private readonly List<ImageTransformOp> _transforms = new(); // Ordered list of Rotate/Flip clicks
+    private Rect _cropNorm = new(0, 0, 1, 1);                    // Full image (0%..100%) until user drags a crop box
+    private double? _lockedAspect;                               // Locked width/height ratio (e.g. 16/9), or null for Freeform
 
     private AnnotationKind _annotationTool = AnnotationKind.Arrow;
     private string _selectedColorHex = "#FF4D4F";
@@ -49,17 +76,19 @@ public partial class PhotoEditorWindow : Window
 
     private List<PhotoAnnotation> _annotations = new();
     private List<PhotoRedaction> _redactions = new();
+
+    // Two classic Undo/Redo stacks (like two piles of cards: Ctrl+Z pops from Undo onto Redo!)
     private readonly Stack<UndoSnapshot> _undoStack = new();
     private readonly Stack<UndoSnapshot> _redoStack = new();
 
-    // Drag states
+    // Live mouse-dragging state
     private bool _isDragging;
     private CropDragHandle _cropHandle = CropDragHandle.None;
     private Point _dragStartNorm;
     private Rect _cropAtDragStart;
-    private List<Point>? _activePenPoints;
-    private Point _drawEndNorm;
-    private TextBox? _inlineTextBox;
+    private List<Point>? _activePenPoints; // Points collected so far during a freehand Pen stroke
+    private Point _drawEndNorm;            // Current mouse endpoint while dragging an Arrow, Box, or Redaction
+    private TextBox? _inlineTextBox;       // Temporary typing box floating over the image for the Text tool
     private Point _inlineTextNorm;
 
     private PhotoEditorWindow(string imagePath, PhotoEditTab initialTab, AppSettings settings)
@@ -69,9 +98,10 @@ public partial class PhotoEditorWindow : Window
         _settings = settings;
         _activeTab = initialTab;
 
-        Title = $"Clementine â€” Photo Studio ({Path.GetFileName(imagePath)})";
+        Title = $"Clementine — Photo Studio ({Path.GetFileName(imagePath)})";
         FooterStatusText.Text = Path.GetFileName(imagePath);
 
+        // "Debounce" means: wait 25 milliseconds after the slider stops wiggling before repainting pixels
         _adjustDebounce = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(25) };
         _adjustDebounce.Tick += (_, _) =>
         {
@@ -92,6 +122,10 @@ public partial class PhotoEditorWindow : Window
         };
     }
 
+    /// <summary>
+    /// Opens Photo Studio as a modal window and returns the completed PhotoEditSpec recipe
+    /// when the user clicks "Apply &amp; Save" (or null if they clicked Cancel).
+    /// </summary>
     public static PhotoEditSpec? ShowEditor(string imagePath, PhotoEditTab initialTab, AppSettings settings)
     {
         var win = new PhotoEditorWindow(imagePath, initialTab, settings);
@@ -116,6 +150,10 @@ public partial class PhotoEditorWindow : Window
         return null;
     }
 
+    /// <summary>
+    /// Reads the original photo's full dimensions (for the pixel readout) and decodes a fast
+    /// 960px preview so the studio feels instant even on huge camera files.
+    /// </summary>
     private async Task LoadPreviewAsync()
     {
         try
@@ -171,6 +209,7 @@ public partial class PhotoEditorWindow : Window
         StyleTabButton(TabAnnotateBtn, tab == PhotoEditTab.Annotate);
         StyleTabButton(TabRedactBtn, tab == PhotoEditTab.Redact);
 
+        // Pick a helpful mouse cursor shape for the current tool (crosshair, I-beam text cursor, or arrow)
         ImageStage.Cursor = tab switch
         {
             PhotoEditTab.Crop     => Cursors.Cross,
@@ -223,6 +262,7 @@ public partial class PhotoEditorWindow : Window
         btn.FontWeight = active ? FontWeights.Bold : FontWeights.Normal;
     }
 
+    /// <summary>Creates the row of clickable color squares in the Annotate panel, highlighting the chosen one.</summary>
     private void BuildColorSwatches()
     {
         ColorSwatches.Children.Clear();
@@ -271,6 +311,10 @@ public partial class PhotoEditorWindow : Window
         RedrawOverlays();
     }
 
+    /// <summary>
+    /// Shrinks or enlarges ImageStage (and all 3 overlay canvases) to fit neatly inside the window
+    /// without ever stretching or squishing the photo's real proportions!
+    /// </summary>
     private void FitStageToContainer()
     {
         if (_orientedPreview == null) return;
@@ -293,6 +337,7 @@ public partial class PhotoEditorWindow : Window
         InlineTextCanvas.Height = stageH;
     }
 
+    /// <summary>Applies current color sliders and permanent pixel redactions onto the live preview image.</summary>
     private void RefreshRenderedPreview()
     {
         if (_orientedPreview == null) return;
@@ -318,6 +363,7 @@ public partial class PhotoEditorWindow : Window
         GammaVal.Text = $"{GammaSlider.Value:0.00}";
         WarmthVal.Text = $"{WarmthSlider.Value:0}";
 
+        // Restart the 25ms countdown so fast slider drags don't queue up dozens of redraws
         _adjustDebounce.Stop();
         _adjustDebounce.Start();
     }
@@ -366,6 +412,8 @@ public partial class PhotoEditorWindow : Window
 
     // =========================================================================
     // TRANSFORMS (ROTATE & FLIP)
+    // When you rotate or flip the photo, we ALSO rotate/flip your existing crop
+    // box, annotations, and redactions so everything stays glued to the right spots!
     // =========================================================================
     private void ApplyTransformOp(ImageTransformOp op)
     {
@@ -373,6 +421,7 @@ public partial class PhotoEditorWindow : Window
         CommitInlineTextIfOpen();
 
         _transforms.Add(op);
+        // Rotating 90 degrees swaps width and height!
         if (op is ImageTransformOp.Rotate90Cw or ImageTransformOp.Rotate90Ccw)
             (_origPixelWidth, _origPixelHeight) = (_origPixelHeight, _origPixelWidth);
 
@@ -421,11 +470,12 @@ public partial class PhotoEditorWindow : Window
         }
     }
 
+    /// <summary>Reshapes the current crop box around its center to match a locked ratio like 1:1 or 16:9.</summary>
     private void FitCropToAspect(double targetAspect)
     {
         if (_orientedPreview == null) return;
         double imgAspect = (double)_orientedPreview.PixelWidth / _orientedPreview.PixelHeight;
-        double normAspect = targetAspect / imgAspect; // normW / normH
+        double normAspect = targetAspect / imgAspect; // Converts pixel ratio into normalized (0..1) width/height ratio
 
         double cx = _cropNorm.X + _cropNorm.Width / 2.0;
         double cy = _cropNorm.Y + _cropNorm.Height / 2.0;
@@ -457,6 +507,7 @@ public partial class PhotoEditorWindow : Window
         UpdateCropDimensionsReadout();
     }
 
+    /// <summary>Updates the green "Output: W x H px" box by scaling our percentage crop against the original full-res size.</summary>
     private void UpdateCropDimensionsReadout()
     {
         int outW = Math.Max(1, (int)Math.Round(_cropNorm.Width * _origPixelWidth));
@@ -468,6 +519,8 @@ public partial class PhotoEditorWindow : Window
     // =========================================================================
     // STAGE MOUSE INTERACTION (CROP / ANNOTATE / REDACT)
     // =========================================================================
+
+    /// <summary>Converts a mouse pixel coordinate on ImageStage into a 0.0..1.0 percentage coordinate.</summary>
     private Point ToNormalized(Point stagePos)
     {
         double w = double.IsNaN(ImageStage.Width) ? 1 : Math.Max(1, ImageStage.Width);
@@ -478,6 +531,7 @@ public partial class PhotoEditorWindow : Window
     private void OnStageMouseDown(object sender, MouseButtonEventArgs e)
     {
         if (_orientedPreview == null) return;
+        // Let clicks inside an open inline TextBox behave normally (moving the text cursor)
         if (_inlineTextBox != null && ReferenceEquals(e.OriginalSource, _inlineTextBox)) return;
         CommitInlineTextIfOpen();
 
@@ -490,7 +544,7 @@ public partial class PhotoEditorWindow : Window
             _dragStartNorm = norm;
             _cropAtDragStart = _cropNorm;
             _isDragging = true;
-            ImageStage.CaptureMouse();
+            ImageStage.CaptureMouse(); // Keeps receiving mouse moves even if your cursor drifts past the image edge
             return;
         }
 
@@ -526,6 +580,7 @@ public partial class PhotoEditorWindow : Window
         if (_orientedPreview == null) return;
         var pos = e.GetPosition(ImageStage);
 
+        // When hovering (not dragging) in Crop mode, swap the cursor to resize arrows over edges/corners
         if (!_isDragging)
         {
             if (_activeTab == PhotoEditTab.Crop)
@@ -554,6 +609,7 @@ public partial class PhotoEditorWindow : Window
         else if (_activeTab == PhotoEditTab.Annotate)
         {
             _drawEndNorm = norm;
+            // Only record a new freehand Pen point once the mouse moves a tiny distance (keeps strokes smooth & lightweight)
             if (_annotationTool == AnnotationKind.Pen && _activePenPoints != null)
             {
                 var last = _activePenPoints[^1];
@@ -615,6 +671,10 @@ public partial class PhotoEditorWindow : Window
         RedrawOverlays();
     }
 
+    /// <summary>
+    /// Checks if the mouse pointer is within 12 pixels of a crop corner, edge, inside the box (Move),
+    /// or outside the box (start drawing a brand-new crop box).
+    /// </summary>
     private CropDragHandle HitTestCropHandle(Point pos)
     {
         double w = ImageStage.Width;
@@ -639,9 +699,10 @@ public partial class PhotoEditorWindow : Window
         return CropDragHandle.New;
     }
 
+    /// <summary>Moves or resizes the normalized crop rectangle while keeping it inside 0..1 bounds and honoring any locked aspect ratio.</summary>
     private void UpdateCropDrag(Point norm)
     {
-        const double minSpan = 0.04;
+        const double minSpan = 0.04; // Crop box can never collapse smaller than 4% of the image
         double dx = norm.X - _dragStartNorm.X;
         double dy = norm.Y - _dragStartNorm.Y;
 
@@ -706,6 +767,8 @@ public partial class PhotoEditorWindow : Window
 
     // =========================================================================
     // INLINE TEXT INPUT
+    // Pops up a floating dark text box right where you clicked on the photo!
+    // Press Enter (or click elsewhere) to stamp the label; press Esc to cancel.
     // =========================================================================
     private void OpenInlineTextInput(Point stagePos, Point normPos)
     {
@@ -780,7 +843,7 @@ public partial class PhotoEditorWindow : Window
         foreach (var ann in _annotations)
             DrawAnnotationOnCanvas(ann, w, h, minDim);
 
-        // 2. Active in-progress drawing preview
+        // 2. Active in-progress drawing preview (while left mouse button is still held down)
         if (_isDragging && _activeTab == PhotoEditTab.Annotate)
         {
             double relSize = 0.002 + StrokeSizeSlider.Value * 0.0012;
@@ -806,7 +869,7 @@ public partial class PhotoEditorWindow : Window
             AnnotationCanvas.Children.Add(box);
         }
 
-        // 3. Crop Mask & Handles
+        // 3. Crop Mask & Handles (darkens the 4 regions outside the crop box + draws rule-of-thirds & 8 handles)
         double cx = _cropNorm.X * w;
         double cy = _cropNorm.Y * h;
         double cw = _cropNorm.Width * w;
@@ -822,7 +885,7 @@ public partial class PhotoEditorWindow : Window
             AddMaskRect(0, cy, cx, ch, dimBrush);
             AddMaskRect(cx + cw, cy, Math.Max(0, w - (cx + cw)), ch, dimBrush);
 
-            // Rule of thirds lines
+            // Rule-of-thirds composition guide lines (2 vertical + 2 horizontal)
             var gridBrush = new SolidColorBrush(Color.FromArgb(80, 255, 255, 255));
             for (int k = 1; k <= 2; k++)
             {
@@ -842,7 +905,7 @@ public partial class PhotoEditorWindow : Window
             Canvas.SetTop(frame, cy);
             CropOverlayCanvas.Children.Add(frame);
 
-            // 8 Grab Handles
+            // 8 Grab Handles (4 corners + 4 edge midpoints)
             Point[] handles =
             [
                 new(cx, cy), new(cx + cw / 2, cy), new(cx + cw, cy),
@@ -866,7 +929,7 @@ public partial class PhotoEditorWindow : Window
         }
         else if (hasCrop)
         {
-            // Subtle dashed crop boundary reminder while on other tabs
+            // Subtle dashed crop boundary reminder while working on Adjust / Annotate / Redact tabs
             var outline = new Rectangle
             {
                 Width = cw,
@@ -890,6 +953,7 @@ public partial class PhotoEditorWindow : Window
         CropOverlayCanvas.Children.Add(rect);
     }
 
+    /// <summary>Paints one Pen stroke, Box, Arrow (with 2 angled tip wings), or dark-pill Text badge onto AnnotationCanvas.</summary>
     private void DrawAnnotationOnCanvas(PhotoAnnotation ann, double w, double h, double minDim)
     {
         var brush = (SolidColorBrush)new BrushConverter().ConvertFromString(ann.ColorHex)!;
@@ -934,6 +998,7 @@ public partial class PhotoEditorWindow : Window
                 StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round
             });
 
+            // Compute two arrowhead wings rotated +/- ~28 degrees backward from the tip (p2)
             var vec = p2 - p1;
             if (vec.Length > 1.0)
             {
@@ -984,7 +1049,7 @@ public partial class PhotoEditorWindow : Window
     private void PushUndo()
     {
         _undoStack.Push(new UndoSnapshot(_annotations.ToList(), _redactions.ToList()));
-        _redoStack.Clear();
+        _redoStack.Clear(); // Doing a brand-new edit wipes out any old "future" Redo branch
         UpdateUndoButtons();
     }
 
@@ -1032,6 +1097,7 @@ public partial class PhotoEditorWindow : Window
         RefreshRenderedPreview();
     }
 
+    /// <summary>Supports familiar Ctrl+Z (Undo) and Ctrl+Y (Redo) keyboard shortcuts anywhere in Photo Studio.</summary>
     private void OnWindowKeyDown(object sender, KeyEventArgs e)
     {
         if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.Z)

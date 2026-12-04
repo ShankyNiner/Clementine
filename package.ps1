@@ -1,13 +1,45 @@
+# =============================================================================
+# Clementine — Radial drag-and-drop media converter and creative studio
+# Copyright (c) 2026 CARBERITE LLC
+# Licensed under the GNU General Public License v3.0 (GPL-3.0-only). See LICENSE.
+#
+# WHAT THIS FILE DOES:
+# package.ps1 is Clementine's release pipeline orchestrator.
+#
+# One single command runs the entire end-to-end release pipeline:
+#
+#   Step 1: 
+#	  Closes any running Clementine instance and runs build.ps1 to compile
+#     a fresh self-contained Clementine.exe.
+#   Step 2: 
+#	  Double-checks that all required bundled engines (FFmpeg, ImageMagick,
+#     Ghostscript, QPDF, 7-Zip, Pandoc) are present before zipping!
+#   Step 3: 
+#	  Builds a clean Portable ZIP (copying README.md + LICENSE, and
+#     stripping out your personal settings.json, history.json, & logs!).
+#   Step 4: 
+#	  Compiles the Windows Installer (.exe) using Inno Setup (Clementine.iss).
+#   Step 5:
+#	  Calculates official SHA-256 tamper-proof fingerprints for both files
+#     and writes them into dist\releases\SHA256SUMS.txt!
+# =============================================================================
+
 param(
     [string]$Version = "1.0.0",
+    # Pass -FrameworkDependent for a tiny test build that uses your PC's installed .NET 10 runtime
     [switch]$FrameworkDependent
 )
 
 $ErrorActionPreference = "Stop"
 
+# Make sure Clementine isn't currently running (otherwise Windows locks Clementine.exe during rebuild)
 Stop-Process -Name Clementine -Force -ErrorAction SilentlyContinue
 
-# 1. Build self-contained release binary using hashtable splatting for named/switch params
+# -----------------------------------------------------------------------------
+# STEP 1: BUILD SELF-CONTAINED RELEASE BINARY VIA build.ps1
+# "@buildParams" is PowerShell "splatting" — it cleanly unpacks the hashtable
+# into named parameters (-Version 1.0.0 -SelfContained).
+# -----------------------------------------------------------------------------
 $buildParams = @{
     Version = $Version
 }
@@ -22,7 +54,9 @@ $distDir = Join-Path $PSScriptRoot "dist\Clementine"
 $releaseDir = Join-Path $PSScriptRoot "dist\releases"
 New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
 
-# 2. Verify bundled engines before packaging
+# -----------------------------------------------------------------------------
+# STEP 2: VERIFY ALL BUNDLED ENGINES ARE PRESENT BEFORE PACKAGING
+# -----------------------------------------------------------------------------
 $requiredEngines = @(
     "engines\ffmpeg\ffmpeg.exe",
     "engines\ffmpeg\ffprobe.exe",
@@ -40,7 +74,11 @@ if ($missing.Count -gt 0) {
 
 $releaseArtifacts = New-Object System.Collections.Generic.List[string]
 
-# 3. Create clean Portable ZIP (includes portable.txt + README.md, excludes personal settings/history/log)
+# -----------------------------------------------------------------------------
+# STEP 3: CREATE CLEAN PORTABLE ZIP
+# Stages into a fresh temp folder so we can include README.md + LICENSE and
+# delete local developer settings/history/logs without touching dist\Clementine!
+# -----------------------------------------------------------------------------
 $portableStage = Join-Path $env:TEMP ("clementine_portable_" + [Guid]::NewGuid().ToString("N"))
 $portableInner = Join-Path $portableStage "Clementine"
 New-Item -ItemType Directory -Force -Path $portableInner | Out-Null
@@ -55,11 +93,11 @@ try {
     if (Test-Path $readmeSrc) {
         Copy-Item $readmeSrc (Join-Path $portableInner "README.md") -Force
     }
-	
-	$licenseSrc = Join-Path $PSScriptRoot "LICENSE"
-	if (Test-Path $licenseSrc) {
-		Copy-Item $licenseSrc (Join-Path $portableInner "LICENSE") -Force
-	}
+
+    $licenseSrc = Join-Path $PSScriptRoot "LICENSE"
+    if (Test-Path $licenseSrc) {
+        Copy-Item $licenseSrc (Join-Path $portableInner "LICENSE") -Force
+    }
 
     $zipPath = Join-Path $releaseDir "Clementine-v$Version-win-x64-portable.zip"
     if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
@@ -73,7 +111,10 @@ finally {
     Remove-Item $portableStage -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-# 4. Build Windows Installer via Inno Setup (ISCC.exe)
+# -----------------------------------------------------------------------------
+# STEP 4: BUILD WINDOWS INSTALLER VIA INNO SETUP (ISCC.exe)
+# Searches the standard Inno Setup 6 install folders plus Windows' PATH.
+# -----------------------------------------------------------------------------
 $isccCandidates = @(
     "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
     "${env:ProgramFiles}\Inno Setup 6\ISCC.exe",
@@ -103,7 +144,11 @@ if ($iscc) {
     Write-Host "Then re-run: powershell -ExecutionPolicy Bypass -File .\package.ps1 -Version $Version" -ForegroundColor White
 }
 
-# 5. Auto-generate SHA256SUMS.txt beside the release artifacts
+# -----------------------------------------------------------------------------
+# STEP 5: AUTO-GENERATE SHA256SUMS.txt BESIDE THE RELEASE ARTIFACTS
+# SHA-256 creates a unique 64-character mathematical fingerprint for each binary
+# so users can verify their download was never corrupted or tampered with.
+# -----------------------------------------------------------------------------
 $hashLines = New-Object System.Collections.Generic.List[string]
 foreach ($artifact in $releaseArtifacts) {
     if (Test-Path $artifact) {

@@ -1,3 +1,36 @@
+<!--
+===============================================================================
+Clementine — Radial drag-and-drop media converter and creative studio
+Copyright (c) 2026 CARBERITE LLC
+Licensed under the GNU General Public License v3.0 (GPL-3.0-only). See LICENSE.
+
+WHAT THIS FILE DOES:
+CollageEditorWindow.xaml is a magnetic collage studio for bundling separate
+image files together into one final grid collage image file.
+
+You can pick a grid shape at the top:
+
+        1. Auto Grid   2. Horizontal Strip
+    3. Vertical Strip   4. 2-Column    5. 3-Column
+
+And drag your photo tiles around on a white paper matte to arrange them 
+before ImageMagick stitches them into one PNG.
+
+HOW THE THREE STACKED WORKSPACE LAYERS WORK:
+
+  1. Center (PreviewScroll -> CollageMatte):
+       The white paper frame holding your photo tiles (TileCanvas) plus an
+       invisible overlay (OverlayCanvas) that paints glowing insertion lines
+       and SWAP rings while you drag.
+  2. Right Side (OmittedTrayContainer):
+       A slide-out "bench" on the right edge! It stays hidden until you start
+       dragging a tile or omit a photo (so photos you leave out aren't deleted—
+       they just wait neatly on the bench in case you change your mind).
+  3. Top Layer (GhostCanvas):
+       Covers the entire workspace so the floating "ghost" tile you are
+       dragging can glide smoothly between the grid and the Omitted tray!
+===============================================================================
+-->
 <Window x:Class="Clementine.CollageEditorWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
@@ -16,10 +49,11 @@
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
-        <!-- Header & Layout Selector -->
+        <!-- ROW 0: Header Title & Grid Layout Dropdown -->
         <DockPanel Grid.Row="0" Margin="0,0,0,12">
             <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center" Margin="12,0,0,0">
                 <TextBlock Text="Layout:" VerticalAlignment="Center" Margin="0,0,8,0" Foreground="#B8C0CC" FontSize="12"/>
+                <!-- Each item's "Tag" is the short layout name sent to ConversionService's ImageMagick montage -->
                 <ComboBox x:Name="LayoutCombo" Width="170" SelectedIndex="0" SelectionChanged="OnLayoutChanged">
                     <ComboBoxItem Content="Auto Grid (Balanced)" Tag="auto"/>
                     <ComboBoxItem Content="Horizontal Strip" Tag="horizontal"/>
@@ -37,8 +71,9 @@
             </StackPanel>
         </DockPanel>
 
-        <!-- Workspace: Responsive Centered Preview + Responsive Right Omitted Tray + Full-Span Ghost Layer -->
+        <!-- ROW 1: Main Workspace (Centered Collage Preview + Right Omitted Tray + Floating Ghost Layer) -->
         <Border Grid.Row="1" Background="#161A23" BorderBrush="#282F3E" BorderThickness="1" CornerRadius="8" ClipToBounds="True">
+            <!-- WorkspaceGrid listens to mouse movement across BOTH the grid and the Omitted tray -->
             <Grid x:Name="WorkspaceGrid"
                   Background="Transparent"
                   SizeChanged="OnWorkspaceSizeChanged"
@@ -46,7 +81,7 @@
                   PreviewMouseLeftButtonUp="OnWorkspaceMouseUp"
                   LostMouseCapture="OnWorkspaceLostCapture">
 
-                <!-- Full-width centered preview -->
+                <!-- Full-width centered preview with a crisp white collage matte behind the tiles -->
                 <ScrollViewer x:Name="PreviewScroll"
                               VerticalScrollBarVisibility="Auto"
                               HorizontalScrollBarVisibility="Auto"
@@ -59,6 +94,7 @@
                         <Grid x:Name="StageGrid">
                             <Canvas x:Name="TileCanvas"/>
                             <Canvas x:Name="OverlayCanvas" IsHitTestVisible="False" Visibility="Collapsed"/>
+                            <!-- Shown only if the user omits every single photo from the collage -->
                             <TextBlock x:Name="EmptyStageText"
                                        Text="All images omitted.&#x0a;Double-click or drag from the right tray to restore."
                                        Foreground="#7A8496"
@@ -71,17 +107,19 @@
                     </Border>
                 </ScrollViewer>
 
-                <!-- Floating Right-Hand Omitted Tray (scales with window so it never encroaches on preview) -->
+                <!-- Floating Right-Hand Omitted Tray (scales with window width so it never overlaps the preview) -->
                 <Grid x:Name="OmittedTrayContainer"
                       Width="148"
                       HorizontalAlignment="Right"
                       Visibility="Collapsed">
+                    <!-- Glows soft pink when you drag a grid tile over the tray to omit it -->
                     <Border x:Name="OmittedDropHighlight"
                             Background="Transparent"
                             Margin="1,18,0,18"
                             CornerRadius="0,6,6,0"
                             IsHitTestVisible="False"/>
 
+                    <!-- Thin vertical divider line separating the tray from the main collage area -->
                     <Rectangle Width="1"
                                HorizontalAlignment="Left"
                                Margin="0,22,0,22"
@@ -104,6 +142,7 @@
                                 <StackPanel x:Name="OmittedStack" HorizontalAlignment="Center"/>
                             </ScrollViewer>
 
+                            <!-- Friendly hint shown when dragging a tile while the Omitted tray is empty -->
                             <TextBlock x:Name="OmittedDropPrompt"
                                        Text="Drop here&#x0a;to omit"
                                        FontFamily="Consolas"
@@ -118,12 +157,12 @@
                     </DockPanel>
                 </Grid>
 
-                <!-- Full-workspace floating ghost layer -->
+                <!-- Full-workspace floating ghost layer (holds the dragged photo tile following your mouse) -->
                 <Canvas x:Name="GhostCanvas" IsHitTestVisible="False"/>
             </Grid>
         </Border>
 
-        <!-- Footer -->
+        <!-- ROW 2: Footer (Included image counter on the left, Cancel / Build Collage on the right) -->
         <DockPanel Grid.Row="2" Margin="0,12,0,0">
             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" DockPanel.Dock="Right">
                 <Button Content="Cancel" Padding="14,6" Margin="0,0,8,0" Background="#1C212C" Foreground="#E8ECF2" BorderBrush="#2D3445" Click="OnCancelClick"/>

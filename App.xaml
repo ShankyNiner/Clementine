@@ -1,4 +1,22 @@
-﻿<Application x:Class="Clementine.App"
+﻿<!--
+===============================================================================
+Clementine — Radial drag-and-drop media converter and creative studio
+Copyright (c) 2026 CARBERITE LLC
+Licensed under the GNU General Public License v3.0 (GPL-3.0-only). See LICENSE.
+
+WHAT THIS FILE DOES:
+App.xaml is the front sign for the entire program.
+
+XAML is the blueprint language Windows apps use to describe their layout and
+basic rules. Here we tell Windows two important things:
+
+  1. The C# brain that belongs to this file is "Clementine.App" (App.xaml.cs).
+  2. ShutdownMode="OnExplicitShutdown" — Tells Windows: "Keep Clementine awake 
+	 in the system tray even when its window is closed. Only shut down when the
+	 user explicitly clicks Quit."
+===============================================================================
+-->
+<Application x:Class="Clementine.App"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              ShutdownMode="OnExplicitShutdown">

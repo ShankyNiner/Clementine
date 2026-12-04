@@ -144,6 +144,8 @@ If an individual conversion fails, click its red **ERROR** card in **Recent Jobs
 
 ---
 
+* **Development Note:** Clementine was designed, architected, and tested by **CARBERITE LLC** using modern AI-assisted development workflows (Google Gemini) to accelerate implementation.
+
 Designed and engineered by **CARBERITE LLC** — systems, UI, websites, branding, and content. 
 
 Check us out at **carberite.com**

@@ -1,6 +1,29 @@
-﻿// Clementine — Radial drag-and-drop media converter and creative studio
+﻿// =============================================================================
+// Clementine — Radial drag-and-drop media converter and creative studio
 // Copyright (c) 2026 CARBERITE LLC
 // Licensed under the GNU General Public License v3.0 (GPL-3.0-only). See LICENSE.
+//
+// WHAT THIS FILE DOES:
+// ConversionService.cs is the conversion orchastrator for Clementine!
+// 
+// Whenever you drop files onto a wheel slice (and finish any optional studio
+// popup), App.xaml.cs hands the work order to this file. From here, it decides
+// WHICH specialist tool to call and HOW to run it safely:
+//
+//   - Images & Collages -> ImageMagick
+//   - Video & Audio     -> FFmpeg + FFprobe
+//   - PDFs              -> Ghostscript, QPDF, or our own built-in text-to-PDF writer
+//   - Documents         -> Pandoc (with an HTML bridge for plain .txt -> .docx)
+//   - Subtitles         -> Pure C# (SRT <-> VTT <-> TXT with zero external tools!)
+//   - Archives          -> 7-Zip (with smart 2-step handling for .tar.gz / .tgz)
+//   - QR Codes          -> QrReaderService (ZXing.Net)
+//   - Creative Studios  -> PhotoEditProcessor, VideoEditProcessor, AudioEditProcessor,
+//                          and MetadataProcessor
+//
+// It also makes sure we NEVER accidentally overwrite an existing file (adding
+// " (1)", " (2)" automatically) and neatly organizes multi-file jobs into
+// timestamped "Batch - ..." subfolders when enabled in Settings.
+// =============================================================================
 
 using System;
 using System.Collections.Generic;
@@ -15,6 +38,11 @@ using System.Threading.Tasks;
 
 namespace Clementine;
 
+/// <summary>
+/// A carrying tray that holds extra choices you made in a popup or Creative Studio
+/// (like your target compression size, video speed, collage layout, or trim cuts).
+/// Every field is optional ("= null") because each tool only fills in the ones it needs!
+/// </summary>
 public sealed record ToolOptions(
     long? TargetBytes = null,
     double? SpeedMultiplier = null,
@@ -28,12 +56,19 @@ public sealed record ToolOptions(
     AudioEditSpec? AudioEdit = null,
     MetadataEditSpec? MetadataEdit = null);
 
+/// <summary>
+/// A live progress snapshot sent to ProgressWindow so the corner bar updates smoothly.
+/// When Percent is null, the progress bar sweeps back and forth ("busy" mode).
+/// </summary>
 public sealed record JobProgress(
     string StatusText,
     int CurrentIndex,
     int TotalFiles,
     double? Percent);
 
+/// <summary>
+/// The final report handed back to App.xaml.cs once a job finishes, fails, or is canceled.
+/// </summary>
 public sealed record ConversionSummary(
     IReadOnlyList<string> OutputPaths,
     string SummaryMessage,
@@ -45,6 +80,11 @@ public sealed record ConversionSummary(
 
 public sealed class ConversionService
 {
+    /// <summary>
+    /// Custom error wrapper used when an external engine (like FFmpeg or 7-Zip) fails.
+    /// Keeps a short, readable message for the corner toast AND the full console output
+    /// (STDERR/STDOUT) for the expandable error drawer in Recent Jobs!
+    /// </summary>
     private sealed class EngineProcessException(string shortMessage, string fullDetails) : Exception(shortMessage)
     {
         public string FullDetails { get; } = fullDetails;
@@ -57,6 +97,12 @@ public sealed class ConversionService
         _settings = settings;
     }
 
+    /// <summary>
+    /// The main front door for EVERY job in Clementine.
+    /// First checks special multi-file / studio workflows (like Collage, PDF Merge, Video/Audio
+    /// multi-segment splits, Video Join, and Archive packing), then falls through to a tidy
+    /// loop that processes each dropped file one by one.
+    /// </summary>
     public async Task<ConversionSummary> ExecuteAsync(
         WheelMode mode,
         WheelSlice slice,
@@ -71,11 +117,13 @@ public sealed class ConversionService
 
         try
         {
+            // Special Job 1: QR Scanner (returns decoded text instead of creating files)
             if (slice.Id == "qr")
             {
                 return await ScanQrCodesAsync(files, onProgress, ct);
             }
 
+            // Special Job 2: Photo Collage (combines multiple images into 1 grid PNG)
             if (slice.Id == "collage")
             {
                 var ordered = options.OrderedFiles is { Length: > 0 } ? options.OrderedFiles : files;
@@ -84,6 +132,7 @@ public sealed class ConversionService
                 return new ConversionSummary(outputs, $"Saved collage -> {Path.GetFileName(outputs[0])}");
             }
 
+            // Special Job 3: PDF Merge (combines multiple PDFs/pages into 1 PDF)
             if (slice.Id == "pdf-merge")
             {
                 int count = options.PdfPages?.Count ?? files.Length;
@@ -92,6 +141,7 @@ public sealed class ConversionService
                 return new ConversionSummary(outputs, $"Merged PDF -> {Path.GetFileName(outputs[0])}");
             }
 
+            // Special Job 4: PDF Split / Organize (exports 1 or more page groups into separate PDFs)
             if (slice.Id is "pdf-split" or "split" or "pdf-organize" or "organize" && WheelCatalog.DetectCategory(files[0]) == FileCategory.Pdf)
             {
                 var groups = options.PdfSplitGroups;
@@ -117,6 +167,7 @@ public sealed class ConversionService
                 return new ConversionSummary(outputs, pdfMsg, BatchFolderPath: batchDir);
             }
 
+            // Special Job 5: Video Studio export (Trim, Multi-Split clips, and/or Crop)
             if (options.VideoEdit != null && WheelCatalog.DetectCategory(files[0]) == FileCategory.Video)
             {
                 var spec = options.VideoEdit;
@@ -144,6 +195,7 @@ public sealed class ConversionService
                 return new ConversionSummary(outputs, vidMsg, BatchFolderPath: batchDir);
             }
 
+            // Special Job 6: Audio Studio export (Trim, Multi-Split clips, and/or Bleep/Censor tones)
             if (options.AudioEdit != null && WheelCatalog.DetectCategory(files[0]) == FileCategory.Audio)
             {
                 var spec = options.AudioEdit;
@@ -171,6 +223,7 @@ public sealed class ConversionService
                 return new ConversionSummary(outputs, audMsg, BatchFolderPath: batchDir);
             }
 
+            // Special Job 7: Multiple Images -> 1 multi-page PDF
             if (slice.Id == "to-pdf" && files.Length > 1)
             {
                 var ordered = options.OrderedFiles is { Length: > 0 } ? options.OrderedFiles : files;
@@ -179,6 +232,7 @@ public sealed class ConversionService
                 return new ConversionSummary(outputs, $"Built PDF -> {Path.GetFileName(outputs[0])}");
             }
 
+            // Special Job 8: Join multiple matching videos end-to-end
             if (slice.Id == "join" && files.Length > 1)
             {
                 onProgress(new JobProgress($"Joining {files.Length} videos...", 1, files.Length, null));
@@ -186,7 +240,8 @@ public sealed class ConversionService
                 return new ConversionSummary(outputs, $"Joined {files.Length} videos -> {Path.GetFileName(outputs[0])}");
             }
 
-            // Pack multiple items into a single archive (unless all items are existing archives being batch-converted in Convert mode)
+            // Special Job 9: Pack multiple items into ONE archive — UNLESS every dropped file is already
+            // an archive in Convert mode (e.g. dropping 3 .7z files onto ZIP means "convert each .7z into its own .zip"!)
             bool isBatchArchiveRepack = mode == WheelMode.Convert
                 && files.All(f => !Directory.Exists(f) && WheelCatalog.DetectCategory(f) == FileCategory.Archive);
 
@@ -197,7 +252,11 @@ public sealed class ConversionService
                 return new ConversionSummary(outputs, $"Packed {files.Length} items -> {Path.GetFileName(outputs[0])}");
             }
 
-            // Per-file sequential batch loop
+            // -----------------------------------------------------------------
+            // STANDARD PER-FILE LOOP
+            // Everything else runs cleanly one file at a time, sharing progress evenly
+            // across all files in the batch.
+            // -----------------------------------------------------------------
             if (files.Length > 1 && _settings.UseBatchSubfolders)
             {
                 batchDir = CreateBatchDirectory(files[0], ResolveBatchActionLabel(mode, slice, options));
@@ -209,8 +268,9 @@ public sealed class ConversionService
                 var file = files[i];
                 var fileName = Path.GetFileName(file);
                 double basePct = (double)i / files.Length * 100.0;
-                double sliceWeight = 100.0 / files.Length;
+                double sliceWeight = 100.0 / files.Length; // Each file gets an equal share of the 0..100% progress bar
 
+                // In a mixed-file Batch Metadata run, quietly skip files that don't support metadata scrubbing (like .txt)
                 if (options.MetadataEdit != null && files.Length > 1 && !WheelCatalog.SupportsMetadataScrub(file))
                 {
                     continue;
@@ -230,6 +290,7 @@ public sealed class ConversionService
                     batchDir,
                     subPct =>
                     {
+                        // Blend this single file's 0..1 progress into the overall batch's 0..100% bar
                         double totalPct = Math.Clamp(basePct + subPct * sliceWeight, 0, 100);
                         onProgress(new JobProgress($"{fileName} -> {slice.Label} ({totalPct:F0}%)", i + 1, files.Length, totalPct));
                     },
@@ -272,6 +333,9 @@ public sealed class ConversionService
         }
     }
 
+    /// <summary>
+    /// Routes ONE file to the exact engine method that handles its category and chosen slice.
+    /// </summary>
     private async Task<List<string>> ProcessSingleFileAsync(
         WheelMode mode,
         WheelSlice slice,
@@ -283,6 +347,7 @@ public sealed class ConversionService
     {
         var category = WheelCatalog.DetectCategory(inputPath);
 
+        // Tools Mode routing (Compress, Speed, Channels, Normalize, Snapshot, Photo Studio, Metadata Studio...)
         if (mode == WheelMode.Tools)
         {
             return slice.Id switch
@@ -302,10 +367,11 @@ public sealed class ConversionService
             };
         }
 
+        // Convert Mode: Extract an archive into a clean folder
         if (slice.Id == "extract")
             return [await ExtractArchiveAsync(inputPath, outputDir, ct)];
 
-        // In Convert mode: repack existing archive files (e.g. .7z -> .zip), pack folders/non-archives directly
+        // Convert Mode: Repack existing archive files (e.g. .7z -> .zip), or pack folders/regular files directly
         if (slice.Id is "zip" or "tar" or "tar.gz")
         {
             if (category == FileCategory.Archive && !Directory.Exists(inputPath))
@@ -314,6 +380,7 @@ public sealed class ConversionService
             return [await PackArchiveAsync([inputPath], slice.Id, outputDir, ct)];
         }
 
+        // Convert Mode: Standard category-based conversion
         return category switch
         {
             FileCategory.Image    => [await ConvertImageAsync(inputPath, slice.Id, outputDir, ct)],
@@ -329,6 +396,8 @@ public sealed class ConversionService
 
     // =========================================================================
     // BATCH FOLDER HELPERS
+    // Creates neat folders like "Batch - Convert to JPEG - 2026-12-04 14-30-05"
+    // and deletes empty ones if the user cancels before any files finish.
     // =========================================================================
     private static string ResolveBatchActionLabel(WheelMode mode, WheelSlice slice, ToolOptions options)
     {
@@ -366,6 +435,7 @@ public sealed class ConversionService
         return fullPath;
     }
 
+    /// <summary>Strips characters Windows forbids in folder names (like / \ : * ? " &lt; &gt; |).</summary>
     private static string SanitizeFolderSegment(string raw)
     {
         string cleaned = raw.Replace('/', ' ').Replace('\\', ' ').Replace(':', '-');
@@ -379,6 +449,7 @@ public sealed class ConversionService
         return string.IsNullOrWhiteSpace(result) ? "Edit" : result;
     }
 
+    /// <summary>Deletes a newly created Batch folder ONLY if it ended up completely empty (e.g. after Cancel).</summary>
     private static void CleanupEmptyBatchDirectory(string? batchDir)
     {
         if (string.IsNullOrEmpty(batchDir)) return;
@@ -411,6 +482,13 @@ public sealed class ConversionService
         };
     }
 
+    /// <summary>
+    /// Shrinks an image to hit your target KB/MB size using a "guessing game" called Binary Search!
+    ///   - Phase 1: Tries up to 6 JPEG/WebP quality guesses between 15 and 92, always jumping to the
+    ///     middle so it finds the HIGHEST quality that still fits under your target byte limit.
+    ///   - Phase 2: If even quality 15 is still too big (for example, a huge 6000px photo targeting 50 KB),
+    ///     steps down the physical dimensions (80% -> 65% -> 50% -> 35% -> 25%) until it fits!
+    /// </summary>
     private async Task<string> CompressImageToTargetAsync(
         string inputPath,
         long targetBytes,
@@ -422,6 +500,7 @@ public sealed class ConversionService
         var srcExt = Path.GetExtension(inputPath).TrimStart('.').ToLowerInvariant();
         string outExt = srcExt is "jpg" or "jpeg" or "webp" or "heic" ? srcExt : "jpg";
         var outPath = GetUniqueOutputPath(inputPath, outExt, "_compressed", outputDir);
+        // "[0]" grabs just the first frame if the source is an animated GIF
         string srcArg = srcExt == "gif" ? $"{inputPath}[0]" : inputPath;
 
         int low = 15, high = 92;
@@ -431,6 +510,7 @@ public sealed class ConversionService
 
         try
         {
+            // Phase 1: Binary search on image quality (15..92)
             for (int iter = 0; iter < 6 && low <= high; iter++)
             {
                 ct.ThrowIfCancellationRequested();
@@ -440,6 +520,7 @@ public sealed class ConversionService
                 tempFiles.Add(trial);
 
                 var args = new List<string> { srcArg, "-auto-orient", "-strip" };
+                // JPEGs don't support transparency, so flatten transparent areas onto clean white
                 if (outExt is "jpg" or "jpeg")
                     args.AddRange(["-background", "white", "-alpha", "remove", "-alpha", "off"]);
                 args.AddRange(["-quality", mid.ToString(), trial]);
@@ -450,12 +531,14 @@ public sealed class ConversionService
                 long size = new FileInfo(trial).Length;
                 if (size <= targetBytes)
                 {
+                    // Fits! Save this as our current winner, then try slightly HIGHER quality
                     bestPath = trial;
                     bestSize = size;
                     low = mid + 1;
                 }
                 else
                 {
+                    // Still too big -> try LOWER quality next round
                     if (bestPath == null && size < bestSize)
                     {
                         bestPath = trial;
@@ -465,6 +548,7 @@ public sealed class ConversionService
                 }
             }
 
+            // Phase 2: If quality alone couldn't reach the target, gently scale down image resolution
             int[] scales = [80, 65, 50, 35, 25];
             foreach (int scale in scales)
             {
@@ -495,11 +579,21 @@ public sealed class ConversionService
         }
         finally
         {
+            // Clean up every temporary trial image we generated in %TEMP%
             foreach (var f in tempFiles)
                 try { if (File.Exists(f)) File.Delete(f); } catch { }
         }
     }
 
+    /// <summary>
+    /// Shrinks a video to hit your target MB size using "2-Pass Encoding":
+    ///   - Bitrate Math: (targetBytes * 8 bits) / videoDuration tells us the exact kbps budget
+    ///     (leaving a 6% safety margin for MP4 container overhead).
+    ///   - Pass 1 (0% -> 45%): FFmpeg watches the whole video and takes notes on which scenes have
+    ///     fast action vs. still backgrounds, throwing away dummy output to Windows' "NUL" trash can.
+    ///   - Pass 2 (45% -> 99%): FFmpeg encodes the real MP4 using Pass 1's notes—giving extra data
+    ///     to action scenes so the video looks sharp AND lands right on your target file size!
+    /// </summary>
     private async Task<string> CompressVideoToTargetAsync(
         string inputPath,
         long targetBytes,
@@ -522,6 +616,7 @@ public sealed class ConversionService
 
         try
         {
+            // Pass 1: Analyze motion & complexity ("scale=trunc(iw/2)*2..." guarantees even pixel dimensions required by H.264)
             var p1Args = new List<string>
             {
                 "-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1",
@@ -533,11 +628,13 @@ public sealed class ConversionService
             };
             var res1 = await ProcessRunner.RunAsync(ffmpeg, p1Args, _settings, ct, onStdOutLine: line =>
             {
+                // FFmpeg reports live time in microseconds ("out_time_us="); divide by 1,000,000 for seconds
                 if (line.StartsWith("out_time_us=", StringComparison.Ordinal) && long.TryParse(line.AsSpan(12), out long us))
                     onSubProgress(Math.Clamp((us / 1_000_000.0) / durationSec, 0, 1) * 0.45);
             });
             EnsureSuccess(res1, "FFmpeg (Pass 1)");
 
+            // Pass 2: Encode the real MP4 file with audio & "+faststart" web streaming support
             var p2Args = new List<string>
             {
                 "-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1",
@@ -563,11 +660,16 @@ public sealed class ConversionService
         }
         finally
         {
+            // Delete FFmpeg's temporary 2-pass log files
             foreach (var f in Directory.GetFiles(Path.GetTempPath(), Path.GetFileName(passLog) + "*"))
                 try { File.Delete(f); } catch { }
         }
     }
 
+    /// <summary>
+    /// Shrinks an audio file to your target size by calculating the exact kilobits-per-second
+    /// bitrate needed (clamped safely between 32k and 320k so audio stays listenable).
+    /// </summary>
     private async Task<string> CompressAudioToTargetAsync(
         string inputPath,
         long targetBytes,
@@ -596,7 +698,7 @@ public sealed class ConversionService
             "-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1",
             "-probesize", "50M", "-analyzeduration", "50M",
             "-threads", _settings.GetMaxWorkerThreads().ToString(),
-            "-i", inputPath, "-map", "0:a:0", "-vn"
+            "-i", inputPath, "-map", "0:a:0", "-vn" // "-vn" strips album cover art so encoders never choke
         };
         if (outExt == "mp3") args.AddRange(["-af", "aformat=channel_layouts=mono|stereo"]);
         if (outExt == "opus") args.AddRange(["-ar", "48000"]);
@@ -611,6 +713,11 @@ public sealed class ConversionService
         return outPath;
     }
 
+    /// <summary>
+    /// Shrinks a PDF by stepping through up to 4 Ghostscript image-downsampling levels
+    /// (from crisp 150 DPI eBook quality down to ultra-small 40 DPI) and stopping the moment
+    /// the PDF fits under your target byte limit!
+    /// </summary>
     private async Task<string> CompressPdfToTargetAsync(
         string inputPath,
         long targetBytes,
@@ -666,7 +773,7 @@ public sealed class ConversionService
                     bestPath = trial;
                     bestSize = size;
                 }
-                if (size <= targetBytes) break;
+                if (size <= targetBytes) break; // Reached target size—no need to compress further!
             }
 
             File.Copy(bestPath!, outPath, overwrite: true);
@@ -679,6 +786,10 @@ public sealed class ConversionService
         }
     }
 
+    /// <summary>
+    /// Scans one or more images for QR codes, combines any decoded results, and notes
+    /// the first clickable http/https web link so QuickToolDialog can offer an "Open Link" button.
+    /// </summary>
     private async Task<ConversionSummary> ScanQrCodesAsync(
         string[] files,
         Action<JobProgress> onProgress,
@@ -711,11 +822,16 @@ public sealed class ConversionService
         return new ConversionSummary([], $"Decoded {results.Count} QR code(s)", null, combined, firstUrl);
     }
 
+    /// <summary>
+    /// Uses ImageMagick's "montage" command to stitch multiple photos into a clean, evenly spaced
+    /// grid collage (640x640 cells with 16px white padding) in the exact order chosen in Collage Studio.
+    /// </summary>
     private async Task<string> BuildCollageAsync(string[] inputs, string layout, CancellationToken ct)
     {
         var magick = EngineLocator.Require(EngineKind.ImageMagick, "ImageMagick");
         var outPath = GetUniqueOutputPath(inputs[0], "png", "_collage");
 
+        // For "auto" layout, take the square root of the photo count (e.g. 9 photos -> 3x3 grid!)
         int autoCols = (int)Math.Ceiling(Math.Sqrt(inputs.Length));
         string tile = layout switch
         {
@@ -742,6 +858,11 @@ public sealed class ConversionService
         return outPath;
     }
 
+    /// <summary>
+    /// Speeds up or slows down a video (0.25x slow-motion up to 4.0x timelapse) while keeping
+    /// the audio smoothly time-stretched and in sync!
+    /// "setpts=(1/speed)*PTS" stretches or squishes every video frame's timestamp.
+    /// </summary>
     private async Task<string> ChangeVideoSpeedAsync(
         string inputPath,
         double speed,
@@ -791,6 +912,10 @@ public sealed class ConversionService
         return outPath;
     }
 
+    /// <summary>
+    /// FFmpeg's "atempo" audio speed filter only accepts numbers between 0.5x and 2.0x in a single step!
+    /// To achieve 4.0x or 0.25x, we chain multiple atempo filters together (e.g. "atempo=2.0,atempo=2.0" = 4x).
+    /// </summary>
     private static string BuildAtempoChain(double speed)
     {
         var stages = new List<string>();
@@ -809,6 +934,10 @@ public sealed class ConversionService
         return string.Join(",", stages);
     }
 
+    /// <summary>
+    /// Remixes audio channels: downmix to Mono, upmix to Stereo, isolate only the Left or Right
+    /// speaker (great for fixing 1-sided mic recordings!), or swap Left and Right.
+    /// </summary>
     private async Task<string> ChangeAudioChannelsAsync(
         string inputPath,
         string mode,
@@ -839,13 +968,13 @@ public sealed class ConversionService
                 args.AddRange(["-ac", "2"]);
                 break;
             case "left":
-                args.AddRange(["-af", "pan=mono|c0=FL"]);
+                args.AddRange(["-af", "pan=mono|c0=FL"]); // Copy Front-Left into a single mono track
                 break;
             case "right":
-                args.AddRange(["-af", "pan=mono|c0=FR"]);
+                args.AddRange(["-af", "pan=mono|c0=FR"]); // Copy Front-Right into a single mono track
                 break;
             case "swap":
-                args.AddRange(["-af", "pan=stereo|c0=c1|c1=c0"]);
+                args.AddRange(["-af", "pan=stereo|c0=c1|c1=c0"]); // Swap channel 0 (L) and channel 1 (R)
                 break;
         }
 
@@ -875,14 +1004,16 @@ public sealed class ConversionService
         var srcExt = Path.GetExtension(inputPath).ToLowerInvariant();
 
         var args = new List<string>();
+        // Render vector SVGs at crisp 288 DPI with a transparent background so they never look blurry
         if (srcExt == ".svg")
             args.AddRange(["-background", "none", "-density", "288"]);
 
         // Prevent animated GIFs from splitting into out-0.jpg, out-1.jpg when targeting single-frame image formats
         bool extractFirstFrame = srcExt == ".gif" && targetExt is "jpg" or "jpeg" or "png" or "bmp" or "heic";
         args.Add(extractFirstFrame ? $"{inputPath}[0]" : inputPath);
-        args.Add("-auto-orient");
+        args.Add("-auto-orient"); // Fixes sideways smartphone photos automatically
 
+        // Formats without transparency (JPG/BMP) flatten transparent pixels onto white instead of turning black
         if (targetExt is "jpg" or "jpeg" or "bmp")
             args.AddRange(["-background", "white", "-alpha", "remove", "-alpha", "off"]);
 
@@ -897,6 +1028,7 @@ public sealed class ConversionService
         return outPath;
     }
 
+    /// <summary>Packs 1 or more images into a single PDF document (1 image per page).</summary>
     private async Task<string> ImagesToPdfAsync(string[] inputs, string? outputDir, CancellationToken ct)
     {
         var magick = EngineLocator.Require(EngineKind.ImageMagick, "ImageMagick");
@@ -928,6 +1060,8 @@ public sealed class ConversionService
         double durationSec = await ProbeDurationSecondsAsync(inputPath, ct);
         string threads = _settings.GetMaxWorkerThreads().ToString();
 
+        // "-probesize 50M -analyzeduration 50M" lets FFmpeg peek deeply into quirky recordings
+        // so it never misses an audio or video stream that starts late.
         var args = new List<string>
         {
             "-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1",
@@ -937,7 +1071,7 @@ public sealed class ConversionService
 
         switch (targetExt)
         {
-            // Video targets: explicitly map primary video + optional audio, drop incompatible subtitle/data streams
+            // Video targets: explicitly map primary video ("0:v:0") + optional audio ("0:a?"), drop incompatible subtitle/data streams ("-sn")
             case "mp4":
                 args.AddRange(["-map", "0:v:0", "-map", "0:a?", "-sn", "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-c:v", "libx264", "-preset", "medium", "-crf", "21", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]);
                 break;
@@ -957,10 +1091,12 @@ public sealed class ConversionService
                 args.AddRange(["-map", "0:v:0", "-map", "0:a?", "-sn", "-c:v", "wmv2", "-b:v", "3000k", "-af", "aformat=channel_layouts=mono|stereo", "-ar", "44100", "-c:a", "wmav2", "-b:a", "192k"]);
                 break;
             case "gif":
+                // High-quality GIF recipe: caps at 15fps and 640px wide, then builds a custom 256-color palette ("palettegen" + "paletteuse")
                 args.AddRange(["-map", "0:v:0", "-an", "-vf", "fps=15,scale='min(640,iw)':-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse"]);
                 break;
 
-            // Audio targets: ALWAYS strip video / embedded cover art (-vn) so OGG/Opus/WAV/AIFF/M4A never choke on attached pics
+            // Audio targets: ALWAYS map only audio ("0:a:0") and strip video / embedded cover art ("-vn")
+            // so OGG/Opus/WAV/AIFF/M4A never choke on attached album cover JPEGs!
             case "mp3":
                 args.AddRange(["-map", "0:a:0", "-vn", "-af", "aformat=channel_layouts=mono|stereo", "-c:a", "libmp3lame", "-q:a", "2", "-id3v2_version", "3"]);
                 break;
@@ -1001,6 +1137,7 @@ public sealed class ConversionService
         return outPath;
     }
 
+    /// <summary>Grabs 1 crisp PNG still frame from 20% into the video (skipping boring black intro frames).</summary>
     private async Task<string> VideoSnapshotAsync(string inputPath, string? outputDir, CancellationToken ct)
     {
         var ffmpeg = EngineLocator.Require(EngineKind.Ffmpeg, "FFmpeg");
@@ -1019,6 +1156,9 @@ public sealed class ConversionService
         return outPath;
     }
 
+    /// <summary>
+    /// Evens out audio volume to broadcast/streaming loudness (-14 LUFS) using FFmpeg's EBU R128 loudnorm filter.
+    /// </summary>
     private async Task<string> NormalizeAudioAsync(string inputPath, string? outputDir, Action<double> onSubProgress, CancellationToken ct)
     {
         var ffmpeg = EngineLocator.Require(EngineKind.Ffmpeg, "FFmpeg");
@@ -1027,7 +1167,8 @@ public sealed class ConversionService
         var outPath = GetUniqueOutputPath(inputPath, ext, "_normalized", outputDir);
         double durationSec = await ProbeDurationSecondsAsync(inputPath, ct);
 
-        // loudnorm internally upsamples to 192 kHz, so lock output sample rate to 48 kHz and strip attached cover-art video streams
+        // loudnorm internally upsamples audio to 192 kHz! MP3/Opus can't save 192 kHz audio,
+        // so we lock "-ar 48000" (48 kHz) and strip attached cover-art video streams ("-map 0:a:0 -vn").
         var args = new List<string>
         {
             "-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1",
@@ -1051,13 +1192,16 @@ public sealed class ConversionService
             if (durationSec > 0 && line.StartsWith("out_time_us=", StringComparison.Ordinal) &&
                 long.TryParse(line.AsSpan(12), out long us))
             {
-                onSubProgress(Math.Clamp((us / 1_000_000.0) / durationSec, 0.0, 0.99));
+                onSubProgress(Math.Clamp((us / 1_000_000.0) / durationSec, 0, 0.99));
             }
         });
         EnsureSuccess(res, "FFmpeg");
         return outPath;
     }
 
+    /// <summary>
+    /// Stitches multiple videos back-to-back instantly using FFmpeg's "concat" list mode ("-c copy" = no re-encoding!).
+    /// </summary>
     private async Task<string> JoinVideosAsync(string[] inputs, CancellationToken ct)
     {
         var ffmpeg = EngineLocator.Require(EngineKind.Ffmpeg, "FFmpeg");
@@ -1067,6 +1211,7 @@ public sealed class ConversionService
 
         try
         {
+            // Write a tiny playlist file telling FFmpeg the exact order of clips
             var sb = new StringBuilder();
             foreach (var f in inputs)
                 sb.AppendLine($"file '{f.Replace("'", "'\\''")}'");
@@ -1086,6 +1231,7 @@ public sealed class ConversionService
         }
     }
 
+    /// <summary>Asks FFprobe how many seconds long a video or audio file is (used for progress bars &amp; bitrate math).</summary>
     private async Task<double> ProbeDurationSecondsAsync(string inputPath, CancellationToken ct)
     {
         var ffprobe = EngineLocator.Find(EngineKind.Ffprobe);
@@ -1102,6 +1248,7 @@ public sealed class ConversionService
         return 0;
     }
 
+    /// <summary>Checks with FFprobe whether a video file actually has a soundtrack (so silent screen recordings don't error).</summary>
     private async Task<bool> HasAudioStreamAsync(string inputPath, CancellationToken ct)
     {
         var ffprobe = EngineLocator.Find(EngineKind.Ffprobe);
@@ -1115,6 +1262,7 @@ public sealed class ConversionService
         return res.ExitCode == 0 && res.StdOut.Contains("audio", StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>Hands off one trimmed/cropped Video Studio segment to VideoEditProcessor.</summary>
     private async Task<string> ExportVideoSegmentAsync(
         string inputPath,
         VideoEditSpec spec,
@@ -1128,6 +1276,7 @@ public sealed class ConversionService
         return await VideoEditProcessor.ExportSegmentAsync(inputPath, outPath, spec, seg, _settings, ct);
     }
 
+    /// <summary>Hands off one trimmed/bleeped Audio Studio segment to AudioEditProcessor.</summary>
     private async Task<string> ExportAudioSegmentAsync(
         string inputPath,
         AudioEditSpec spec,
@@ -1144,6 +1293,11 @@ public sealed class ConversionService
     // =========================================================================
     // 3. PDFs, DOCS, SUBTITLES, ARCHIVES & METADATA
     // =========================================================================
+
+    /// <summary>
+    /// Converts a PDF into page images (PNG/JPEG at 150 DPI), plain text (TXT), or a Word document (DOCX).
+    /// When a multi-page PDF produces multiple PNG/JPG images, groups them into a clean Batch folder if enabled.
+    /// </summary>
     private async Task<List<string>> ConvertPdfAsync(string inputPath, string targetExt, string? outputDir, CancellationToken ct)
     {
         var gs = EngineLocator.Require(EngineKind.Ghostscript, "Ghostscript");
@@ -1151,6 +1305,7 @@ public sealed class ConversionService
 
         if (targetExt is "png" or "jpg")
         {
+            // Render into a temporary folder first so we know how many pages exist before creating a Batch folder
             var tempRenderDir = Path.Combine(Path.GetTempPath(), $"clementine_pdfpages_{Guid.NewGuid():N}");
             Directory.CreateDirectory(tempRenderDir);
 
@@ -1204,6 +1359,7 @@ public sealed class ConversionService
 
         if (targetExt == "docx")
         {
+            // Two-step bridge: Ghostscript extracts clean text -> our HTML-to-Pandoc helper builds a valid .docx!
             var tempTxt = Path.Combine(Path.GetTempPath(), $"clementine_pdf_{Guid.NewGuid():N}.txt");
             try
             {
@@ -1222,6 +1378,10 @@ public sealed class ConversionService
         throw new NotSupportedException($"PDF -> {targetExt} is not supported.");
     }
 
+    /// <summary>
+    /// Uses QPDF to merge, reorder, or extract specific PDF pages losslessly.
+    /// Note: QPDF returns exit code 3 for harmless PDF warnings (still a valid output!), so 0 and 3 both mean success.
+    /// </summary>
     private async Task<string> MergePdfsAsync(
         string[] inputs,
         IReadOnlyList<PdfPageSpec>? pages,
@@ -1252,6 +1412,10 @@ public sealed class ConversionService
         return outPath;
     }
 
+    /// <summary>
+    /// Converts text/Markdown/Word/RTF documents between PDF, DOCX, and TXT offline
+    /// (without requiring a giant 4 GB LaTeX installation!).
+    /// </summary>
     private async Task<string> ConvertDocumentAsync(string inputPath, string targetExt, string? outputDir, CancellationToken ct)
     {
         var outPath = GetUniqueOutputPath(inputPath, targetExt, null, outputDir);
@@ -1296,6 +1460,10 @@ public sealed class ConversionService
         return outPath;
     }
 
+    /// <summary>
+    /// Wraps plain text paragraphs in safe HTML (&lt;p&gt; and &lt;br/&gt; tags) so Pandoc
+    /// can cleanly turn any plain text or extracted PDF text into a real Microsoft Word (.docx) file.
+    /// </summary>
     private async Task ConvertPlainTextToDocxAsync(string plainText, string outPath, CancellationToken ct)
     {
         var pandoc = EngineLocator.Require(EngineKind.Pandoc, "Pandoc");
@@ -1308,6 +1476,7 @@ public sealed class ConversionService
             sb.AppendLine("<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body>");
             foreach (var para in paragraphs)
             {
+                // HtmlEncode escapes characters like <, >, and & so they show up as normal text in Word
                 var encoded = WebUtility.HtmlEncode(para).Replace("\n", "<br/>");
                 sb.Append("<p>").Append(encoded).AppendLine("</p>");
             }
@@ -1322,6 +1491,12 @@ public sealed class ConversionService
         }
     }
 
+    /// <summary>
+    /// Converts subtitle files directly in C# (super fast—no external engine needed!):
+    ///   - SRT -> VTT: adds "WEBVTT" header and swaps timestamp commas (00:01:02,500) to dots (00:01:02.500).
+    ///   - VTT -> SRT: strips "WEBVTT", re-numbers blocks 1, 2, 3..., and swaps dots back to commas.
+    ///   - Any -> TXT: removes timestamps and numbers, leaving just the clean spoken script!
+    /// </summary>
     private string ConvertSubtitleNative(string inputPath, string targetExt, string? outputDir)
     {
         var text = File.ReadAllText(inputPath, Encoding.UTF8).Replace("\r\n", "\n").Trim();
@@ -1351,6 +1526,7 @@ public sealed class ConversionService
                 if (tsLine < 0) continue;
 
                 var ts = Regex.Replace(lines[tsLine], @"(\d{2}:\d{2}:\d{2})\.(\d{3})", "$1,$2");
+                // VTT allows short "MM:SS.mmm" timestamps without hours; SRT requires "00:MM:SS,mmm"
                 ts = Regex.Replace(ts, @"(?<!\d:)(\d{2}:\d{2})\.(\d{3})", "00:$1,$2");
                 sb.AppendLine(idx++.ToString());
                 sb.AppendLine(ts);
@@ -1361,6 +1537,7 @@ public sealed class ConversionService
             return outPath;
         }
 
+        // Plain TXT script extraction
         var plainLines = text.Split('\n')
             .Where(l => !l.StartsWith("WEBVTT", StringComparison.OrdinalIgnoreCase)
                      && !l.Contains("-->")
@@ -1369,11 +1546,13 @@ public sealed class ConversionService
         return outPath;
     }
 
+    /// <summary>Extracts an archive into a brand-new folder named after the archive.</summary>
     private async Task<string> ExtractArchiveAsync(string archivePath, string? outputDir, CancellationToken ct)
     {
         var sevenZip = EngineLocator.Require(EngineKind.SevenZip, "7-Zip");
         var dir = outputDir ?? _settings.ResolveOutputDirectory(archivePath);
         var stem = Path.GetFileNameWithoutExtension(archivePath);
+        // Strip the extra ".tar" from double-extension names like "backup.tar.gz"
         if (stem.EndsWith(".tar", StringComparison.OrdinalIgnoreCase))
             stem = Path.GetFileNameWithoutExtension(stem);
 
@@ -1384,6 +1563,11 @@ public sealed class ConversionService
         return outDir;
     }
 
+    /// <summary>
+    /// Unpacks an archive completely—including the "Russian nesting doll" trick for .tar.gz / .tgz!
+    /// A .tar.gz file is a .tar box wrapped inside a .gz shell, so 7-Zip unpacks the .gz shell first
+    /// (revealing the inner .tar), and we automatically unpack and delete that inner .tar right away.
+    /// </summary>
     private async Task ExtractArchiveFullyToDirectoryAsync(string sevenZip, string archivePath, string outDir, CancellationToken ct)
     {
         EnsureSuccess(await ProcessRunner.RunAsync(sevenZip, ["x", archivePath, $"-o{outDir}", "-y"], _settings, ct), "7-Zip");
@@ -1405,11 +1589,13 @@ public sealed class ConversionService
         }
     }
 
+    /// <summary>Packs one or more files/folders into a ZIP, TAR, or two-stage TAR.GZ archive.</summary>
     private async Task<string> PackArchiveAsync(string[] inputs, string format, string? outputDir, CancellationToken ct)
     {
         var sevenZip = EngineLocator.Require(EngineKind.SevenZip, "7-Zip");
         if (format == "tar.gz")
         {
+            // Step 1: Bundle files into a temporary .tar -> Step 2: Compress that .tar with gzip -> Delete temp .tar
             var tempTar = Path.Combine(Path.GetTempPath(), $"clementine_{Guid.NewGuid():N}.tar");
             try
             {
@@ -1430,6 +1616,10 @@ public sealed class ConversionService
         return outPath;
     }
 
+    /// <summary>
+    /// Converts one archive format into another (e.g. .rar or .7z -> .zip) by cleanly unpacking
+    /// its contents into a temp folder and repacking them into the new format.
+    /// </summary>
     private async Task<string> ConvertArchiveAsync(string archivePath, string targetFormat, string? outputDir, CancellationToken ct)
     {
         var tempExtract = Path.Combine(Path.GetTempPath(), $"clementine_repack_{Guid.NewGuid():N}");
@@ -1468,6 +1658,14 @@ public sealed class ConversionService
         finally { try { Directory.Delete(tempExtract, recursive: true); } catch { } }
     }
 
+    // =========================================================================
+    // SAFE FILENAME & ERROR HELPERS
+    // =========================================================================
+
+    /// <summary>
+    /// Builds a guaranteed non-overwriting output path (e.g. "photo_compressed.jpg",
+    /// or "photo_compressed (1).jpg" if that file already exists).
+    /// </summary>
     private string GetUniqueOutputPath(
         string inputPath,
         string newExt,
@@ -1515,6 +1713,10 @@ public sealed class ConversionService
         return candidate;
     }
 
+    /// <summary>
+    /// Checks a command-line engine's ExitCode. If it isn't 0, throws our EngineProcessException
+    /// packing both a short toast-friendly summary AND the full STDERR/STDOUT diagnostic log!
+    /// </summary>
     private static void EnsureSuccess(ProcessResult res, string engineName)
     {
         if (res.ExitCode != 0)
@@ -1548,12 +1750,26 @@ public sealed class ConversionService
         }
     }
 
+    /// <summary>
+    /// Clementine's own mini PDF generator written from scratch in pure C#!
+    /// Why? So turning .txt, .md, .docx, or .rtf into a clean, multi-page PDF works 100% offline
+    /// without needing to bundle Microsoft Word or a massive LaTeX engine.
+    ///
+    /// How a raw PDF file works (like a numbered book):
+    ///   - Object 1 (Catalog): The book cover pointing to the table of contents (Object 2).
+    ///   - Object 2 (Pages):   The table of contents listing every page object ID.
+    ///   - Object 3 (Font):    Declares built-in Courier font (guaranteed on every PDF reader).
+    ///   - Pairs of Objects:   Each page gets a Page definition (US Letter: 612 x 792 points)
+    ///                         and a Content stream ("BT ... ET" = Begin Text ... End Text).
+    ///   - Bottom "xref":      A byte-offset index telling PDF viewers exactly where each object starts!
+    /// </summary>
     private static void WriteSimpleTextPdf(string text, string outPath)
     {
         const int maxCharsPerLine = 84;
         const int linesPerPage = 52;
         var wrapped = new List<string>();
 
+        // Word-wrap long lines at 84 characters so text never runs off the right margin
         foreach (var rawLine in text.Replace("\r\n", "\n").Split('\n'))
         {
             if (rawLine.Length == 0) { wrapped.Add(string.Empty); continue; }
@@ -1562,6 +1778,7 @@ public sealed class ConversionService
         }
         if (wrapped.Count == 0) wrapped.Add(string.Empty);
 
+        // Slice the wrapped lines into pages of 52 lines each
         var pages = new List<List<string>>();
         for (int i = 0; i < wrapped.Count; i += linesPerPage)
             pages.Add(wrapped.GetRange(i, Math.Min(linesPerPage, wrapped.Count - i)));
@@ -1582,12 +1799,13 @@ public sealed class ConversionService
             objects.Add($"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {contentObj} 0 R >>");
 
             var stream = new StringBuilder();
-            stream.AppendLine("BT");
-            stream.AppendLine("/F1 10 Tf");
-            stream.AppendLine("50 742 Td");
-            stream.AppendLine("13 TL");
+            stream.AppendLine("BT");        // Begin Text block
+            stream.AppendLine("/F1 10 Tf"); // Use Font 1 (Courier) at 10pt size
+            stream.AppendLine("50 742 Td"); // Start 50pt from left, 742pt from bottom (top-left margin)
+            stream.AppendLine("13 TL");     // Line spacing = 13pt
             foreach (var line in pages[p])
             {
+                // Escape PDF special characters (\, (, )) and replace non-ASCII symbols with spaces
                 var safe = new StringBuilder();
                 foreach (char ch in line)
                 {
@@ -1595,13 +1813,14 @@ public sealed class ConversionService
                     else if (ch >= 32 && ch <= 126) safe.Append(ch);
                     else safe.Append(' ');
                 }
-                stream.AppendLine($"({safe}) Tj T*");
+                stream.AppendLine($"({safe}) Tj T*"); // "Tj" prints the line, "T*" moves down to the next line
             }
-            stream.AppendLine("ET");
+            stream.AppendLine("ET");        // End Text block
             var streamStr = stream.ToString();
             objects.Add($"<< /Length {Encoding.ASCII.GetByteCount(streamStr)} >>\nstream\n{streamStr}endstream");
         }
 
+        // Write the complete PDF bytes into memory, recording each object's exact byte offset for the xref table
         using var ms = new MemoryStream();
         void WriteAscii(string s) { var b = Encoding.ASCII.GetBytes(s); ms.Write(b, 0, b.Length); }
 
@@ -1621,6 +1840,7 @@ public sealed class ConversionService
         File.WriteAllBytes(outPath, ms.ToArray());
     }
 
+    /// <summary>Hands off a Photo Studio edit (crop, adjust, annotate, redact) to PhotoEditProcessor.</summary>
     private async Task<string> EditPhotoAsync(string inputPath, PhotoEditSpec spec, string? outputDir, CancellationToken ct)
     {
         var ext = Path.GetExtension(inputPath).TrimStart('.');
@@ -1629,6 +1849,7 @@ public sealed class ConversionService
         return await PhotoEditProcessor.RenderAndSaveAsync(inputPath, outPath, spec, _settings, ct);
     }
 
+    /// <summary>Hands off a Metadata Studio edit or privacy scrub to MetadataProcessor.</summary>
     private async Task<string> EditMetadataAsync(
         string inputPath,
         FileCategory category,

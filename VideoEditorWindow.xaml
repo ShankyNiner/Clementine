@@ -1,3 +1,49 @@
+<!--
+===============================================================================
+Clementine — Radial drag-and-drop media converter and creative studio
+Copyright (c) 2026 CARBERITE LLC
+Licensed under the GNU General Public License v3.0 (GPL-3.0-only). See LICENSE.
+
+WHAT THIS FILE DOES:
+VideoEditorWindow.xaml is a light-weight mini movie-editing bay built right into
+Clementine.
+
+It is laid out in 4 clean rows from top to bottom:
+
+  Row 0 (Top Bar):
+    - Mode tabs ("Trim & Split" vs "Crop Frame")   - 90° Rotate buttons    
+	- Rotation badge                               - Green clip counter
+	
+  Row 1 (Stage):
+    - LEFT:
+		Video Player
+	- RIGHT:
+		Collapsible sidebar (240px wide) that slides open ONLY when you
+		click "Crop Frame" so Trim mode gets maximum screen space.
+			 
+  Row 2 (Timeline):
+	- Play/Pause Button   - Timecode Readout
+	- -1s/+1s Nudges      - Set In / Set Out / Split Here Buttons
+	
+	And an interactive timeline bar with:
+	  - Draggable start / end handles 
+	  - Draggable orange scissor cuts (SPLIT one clip into multiple
+		video files)
+	  
+  Row 3 (Footer):
+    - Video & Audio export format pickers
+	- Live smart-hint line stating whether Clementine will Fast Copy
+	  or re-encode on export.
+	- Cancel / Export buttons.
+
+SMART FALLBACK PLAYER:
+
+Windows' built-in MediaElement plays MP4/MOV/WMV smoothly, but sometimes can't
+decode exotic codecs (like some MKV or WebM files). Stacked right behind it is
+"FallbackFrameImage"—if Windows can't play a video natively, Clementine quietly
+swaps to FFmpeg frame-by-frame scrubbing so you can still trim & crop anything.
+===============================================================================
+-->
 <Window x:Class="Clementine.VideoEditorWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
@@ -17,8 +63,9 @@
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
-        <!-- Header, Tabs & Orientation Controls -->
+        <!-- ROW 0: Header, Mode Tabs & 90-Degree Rotation Controls -->
         <DockPanel Grid.Row="0" Margin="0,0,0,10">
+            <!-- Displays e.g. "3 split clip(s) ready | 90°" -->
             <TextBlock x:Name="SegmentBadge"
                        DockPanel.Dock="Right"
                        VerticalAlignment="Center"
@@ -32,6 +79,7 @@
                 <Button x:Name="TabTrimBtn" Content="Trim &amp; Split" Padding="11,5" Margin="0,0,6,0" Click="OnTabTrimClick"/>
                 <Button x:Name="TabCropBtn" Content="Crop Frame" Padding="11,5" Margin="0,0,14,0" Click="OnTabCropClick"/>
 
+                <!-- Small vertical divider line between tabs and Rotate buttons -->
                 <Rectangle Width="1" Height="20" Fill="#2D3445" Margin="0,0,12,0" VerticalAlignment="Center"/>
 
                 <Button x:Name="RotateLeftBtn" Content="&#x21BA; Rotate L" ToolTip="Rotate 90° counter-clockwise (Shift+R)"
@@ -43,6 +91,7 @@
                         Background="#1C212C" Foreground="#E8ECF2" BorderBrush="#2D3445"
                         Click="OnRotateRightClick"/>
 
+                <!-- Pops up orange for manual user rotation (e.g. "90°") or teal for auto-detected phone rotation ("Auto 90°") -->
                 <Border x:Name="RotationBadge"
                         Visibility="Collapsed"
                         VerticalAlignment="Center"
@@ -61,14 +110,15 @@
             </StackPanel>
         </DockPanel>
 
-        <!-- Video Preview Stage + Optional Right Crop Inspector -->
+        <!-- ROW 1: Video Preview Stage + Collapsible Right Crop Inspector -->
         <Grid Grid.Row="1" Margin="0,0,0,10">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*"/>
+                <!-- Width flips between 0 (hidden in Trim mode) and 240 (visible in Crop Frame mode) -->
                 <ColumnDefinition x:Name="CropSidebarCol" Width="0"/>
             </Grid.ColumnDefinitions>
 
-            <!-- Video Viewport -->
+            <!-- Left Column: Video Viewport -->
             <Border Grid.Column="0" Background="#161A23" BorderBrush="#282F3E" BorderThickness="1" CornerRadius="8" ClipToBounds="True">
                 <Grid x:Name="StageContainer" SizeChanged="OnStageContainerSizeChanged">
                     <TextBlock x:Name="LoadingText"
@@ -79,6 +129,10 @@
                                HorizontalAlignment="Center"
                                VerticalAlignment="Center"/>
 
+                    <!--
+                    Sized in C# to match the video's exact display aspect ratio (after rotation!)
+                    so the crop box and handles align 1-to-1 with real video pixels.
+                    -->
                     <Grid x:Name="VideoStage"
                           HorizontalAlignment="Center"
                           VerticalAlignment="Center"
@@ -88,6 +142,7 @@
                           MouseMove="OnStageMouseMove"
                           MouseLeftButtonUp="OnStageMouseUp"
                           LostMouseCapture="OnStageLostCapture">
+                        <!-- LoadedBehavior="Manual" lets our C# Play/Pause/Seek buttons control playback directly -->
                         <MediaElement x:Name="VideoPlayer"
                                       LoadedBehavior="Manual"
                                       UnloadedBehavior="Manual"
@@ -96,14 +151,16 @@
                                       MediaOpened="OnMediaOpened"
                                       MediaFailed="OnMediaFailed"
                                       MediaEnded="OnMediaEnded"/>
+                        <!-- Backup image shown automatically if MediaElement cannot decode an exotic codec -->
                         <Image x:Name="FallbackFrameImage"
                                Stretch="Fill"
                                Visibility="Collapsed"
                                RenderOptions.BitmapScalingMode="HighQuality"/>
+                        <!-- Transparent sheet on top where C# paints the crop mask, rule-of-thirds, and 8 grab handles -->
                         <Canvas x:Name="CropOverlayCanvas" IsHitTestVisible="False"/>
                     </Grid>
 
-                    <!-- Non-native codec badge -->
+                    <!-- Little floating notice shown only when FFmpeg frame-scrub fallback mode kicks in -->
                     <Border x:Name="FallbackBadge"
                             Visibility="Collapsed"
                             HorizontalAlignment="Left"
@@ -123,7 +180,7 @@
                 </Grid>
             </Border>
 
-            <!-- Crop Inspector (visible when Crop Frame tab is active) -->
+            <!-- Right Column: Crop Inspector (only visible when Crop Frame tab is active) -->
             <Border x:Name="CropSidebar"
                     Grid.Column="1"
                     Visibility="Collapsed"
@@ -148,6 +205,7 @@
                         <ComboBoxItem Content="4 : 5  (Portrait)" Tag="4:5"/>
                     </ComboBox>
 
+                    <!-- H.264 video encoders require even width & height (divisible by 2), so Clementine aligns automatically -->
                     <Border Background="#181D28" CornerRadius="6" Padding="8" Margin="0,4,0,12">
                         <StackPanel>
                             <TextBlock x:Name="CropDimsText" FontFamily="Consolas" FontSize="11" Foreground="#9ECE6A" Text="Output: —"/>
@@ -160,10 +218,10 @@
             </Border>
         </Grid>
 
-        <!-- Interactive Timeline & Transport Controls -->
+        <!-- ROW 2: Interactive Timeline & Playback Transport Controls -->
         <Border Grid.Row="2" Background="#13161E" BorderBrush="#282F3E" BorderThickness="1" CornerRadius="8" Padding="12,10" Margin="0,0,0,10">
             <StackPanel>
-                <!-- Transport & Marker Buttons -->
+                <!-- Transport Buttons on the left (Play, -1s, +1s, Timecode) & Cut Markers on the right (In, Out, Split) -->
                 <DockPanel Margin="0,0,0,8">
                     <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center">
                         <Button Content="Set In [" ToolTip="Mark start of selection (Shortcut: I)"
@@ -204,7 +262,7 @@
                     </StackPanel>
                 </DockPanel>
 
-                <!-- Draggable Range + Split Marker Timeline -->
+                <!-- Custom-drawn interactive scrubber bar: teal In/Out handles, white playhead, and orange Split cuts -->
                 <Canvas x:Name="TimelineCanvas"
                         Height="52"
                         Background="Transparent"
@@ -215,7 +273,7 @@
                         MouseLeftButtonUp="OnTimelineMouseUp"
                         LostMouseCapture="OnTimelineLostCapture"/>
 
-                <!-- Range Readout -->
+                <!-- Bottom Range Readout & Keyboard Shortcut Cheat Sheet -->
                 <DockPanel Margin="0,4,0,0">
                     <TextBlock x:Name="InOutReadout" FontFamily="Consolas" FontSize="11" Foreground="#94A0B2" Text="In: 00:00.00   Out: 00:00.00"/>
                     <TextBlock DockPanel.Dock="Right" HorizontalAlignment="Right" FontSize="10.5" Foreground="#6D7990"
@@ -224,7 +282,7 @@
             </StackPanel>
         </Border>
 
-        <!-- Footer: Format & Audio Encoders + Export -->
+        <!-- ROW 3: Footer (Video & Audio Format Pickers + Export/Cancel Buttons) -->
         <DockPanel Grid.Row="3">
             <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="12,0,0,0">
                 <Button Content="Cancel" Padding="14,6" Margin="0,0,8,0" Background="#1C212C" Foreground="#E8ECF2" BorderBrush="#2D3445" Click="OnCancelClick"/>
@@ -240,6 +298,7 @@
                     <TextBlock Text="Audio:" VerticalAlignment="Center" Margin="0,0,6,0" FontSize="11.5" Foreground="#B8C0CC"/>
                     <ComboBox x:Name="AudioEncoderCombo" Width="170" SelectionChanged="OnAudioEncoderChanged"/>
                 </WrapPanel>
+                <!-- Live plain-English explanation of whether export will Fast Copy or re-encode -->
                 <TextBlock x:Name="ExportHintText"
                            Margin="0,4,0,0"
                            FontFamily="Consolas"

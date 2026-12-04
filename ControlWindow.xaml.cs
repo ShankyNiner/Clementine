@@ -1,4 +1,33 @@
-﻿using System;
+﻿// =============================================================================
+// Clementine — Radial drag-and-drop media converter and creative studio
+// Copyright (c) 2026 CARBERITE LLC
+// Licensed under the GNU General Public License v3.0 (GPL-3.0-only). See LICENSE.
+//
+// WHAT THIS FILE DOES:
+// ControlWindow.xaml.cs is the brain behind Clementine's main dashboard window.
+// 
+// It powers five distinct features inside the window:
+//
+//   1. Smooth Scrolling:
+//		  Upgrades WPF's normally bumpy mouse-wheel jumps into smooth, gliding
+//		  scroll motion (while still letting nested error boxes scroll on
+//		  their own).
+//   2. Custom Macro Recorder:
+//		  Listens for keyboard combos, F13-F24, or Mouse 4/5 when you click 
+//		  "Record" in Settings.
+//   3. Recent Jobs Console:
+//		  Builds clickable, expandable receipt cards for every finished
+//		  conversion and error log (with one-click Open, Reveal, and Copy).
+//   4. Live System Telemetry & Engine Health:
+//		  Measures RAM/CPU once a second (and pauses when hidden so idle tray
+//		  usage stays near 0%) and probes all	7 bundled CLI engines (FFmpeg,
+//		  ImageMagick, etc.).
+//   5. Hide-to-Tray Behavior:
+//		  Clicking the window's "X" hides it to the tray instead of quitting
+//		  the app—only clicking "Quit" truly shuts down.
+// =============================================================================
+
+using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -18,18 +47,27 @@ namespace Clementine;
 
 public partial class ControlWindow : Window
 {
+    // Tracks which of the 3 top tabs is currently open
     private enum ActiveTab { History, Settings, System }
+
+    // Tracks whether the macro recorder is idle, recording Convert, or recording Tools
     private enum RecordTarget { None, Convert, Tools }
 
+    // =========================================================================
+    // SMOOTH SCROLL CONTROLLER
+    // Normally, one click of a mouse wheel teleports a WPF list abruptly.
+    // This tiny animation helper catches each wheel notch, moves a "target spot"
+    // 32 pixels up or down, and glides smoothly toward it on every monitor frame!
+    // =========================================================================
     private sealed class SmoothScrollController : IDisposable
     {
-        private const double PixelsPerNotch = 32.0;
-        private const double DampingRate = 15.0;
+        private const double PixelsPerNotch = 32.0; // Distance moved per single mouse-wheel click
+        private const double DampingRate = 15.0;    // How snappy the glide stops (higher = faster settle)
 
         private readonly ScrollViewer _sv;
-        private double _targetOffset;
-        private bool _isAnimating;
-        private long _lastTicks;
+        private double _targetOffset; // Where we want the scrollbar to end up
+        private bool _isAnimating;    // True while actively gliding frame-by-frame
+        private long _lastTicks;      // High-precision stopwatch timestamp from the previous frame
 
         public SmoothScrollController(ScrollViewer sv)
         {
@@ -40,7 +78,7 @@ public partial class ControlWindow : Window
 
         private void OnPreviewMouseDown(object sender, MouseButtonEventArgs e)
         {
-            // Yield immediately if the user clicks or drags the scrollbar thumb
+            // Yield immediately if the user clicks or drags the scrollbar thumb manually
             StopAnimation();
         }
 
@@ -48,15 +86,16 @@ public partial class ControlWindow : Window
         {
             if (_sv.ScrollableHeight <= 0.5) return;
 
-            // Let nested scrollable text boxes (e.g. expanded job error consoles) scroll if they have room
+            // Let nested scrollable text boxes (e.g. expanded job error consoles) scroll first if they still have room
             if (e.OriginalSource is DependencyObject dep && CanNestedTextBoxScroll(dep, e.Delta))
                 return;
 
-            e.Handled = true;
+            e.Handled = true; // Take over scrolling from WPF's default jumpy handler
 
             if (!_isAnimating)
                 _targetOffset = _sv.VerticalOffset;
 
+            // Windows reports 120 units per wheel click (positive = up, negative = down)
             double step = -(e.Delta / 120.0) * PixelsPerNotch;
             _targetOffset = Math.Clamp(_targetOffset + step, 0.0, _sv.ScrollableHeight);
 
@@ -64,10 +103,16 @@ public partial class ControlWindow : Window
             {
                 _isAnimating = true;
                 _lastTicks = Stopwatch.GetTimestamp();
+                // CompositionTarget.Rendering fires once per screen refresh (60Hz, 144Hz, etc.)
                 CompositionTarget.Rendering += OnRenderFrame;
             }
         }
 
+        /// <summary>
+        /// Walks up the visual tree from whatever the mouse is hovering over.
+        /// If the cursor is inside an expanded job-details TextBox that can still scroll
+        /// in the wheel's direction, returns true so we don't steal its wheel event!
+        /// </summary>
         private bool CanNestedTextBoxScroll(DependencyObject source, int delta)
         {
             DependencyObject? cur = source;
@@ -90,6 +135,10 @@ public partial class ControlWindow : Window
             return false;
         }
 
+        /// <summary>
+        /// Runs every screen refresh while gliding. Uses frame-rate-independent exponential easing
+        /// so scrolling feels identically smooth on 60Hz laptops and 240Hz gaming monitors!
+        /// </summary>
         private void OnRenderFrame(object? sender, EventArgs e)
         {
             long now = Stopwatch.GetTimestamp();
@@ -100,6 +149,7 @@ public partial class ControlWindow : Window
             double clampedTarget = Math.Clamp(_targetOffset, 0.0, _sv.ScrollableHeight);
             double diff = clampedTarget - current;
 
+            // Close enough (within 0.35 px) -> snap cleanly to the target and stop burning GPU frames
             if (Math.Abs(diff) <= 0.35)
             {
                 _sv.ScrollToVerticalOffset(clampedTarget);
@@ -107,6 +157,7 @@ public partial class ControlWindow : Window
                 return;
             }
 
+            // Move a smooth fraction of the remaining distance based on how much time elapsed
             double alpha = 1.0 - Math.Exp(-DampingRate * dt);
             _sv.ScrollToVerticalOffset(current + diff * alpha);
         }
@@ -126,21 +177,25 @@ public partial class ControlWindow : Window
         }
     }
 
+    // -------------------------------------------------------------------------
+    // WINDOW FIELDS & STATE
+    // -------------------------------------------------------------------------
     private readonly AppSettings _settings;
-    private readonly DispatcherTimer _telemetryTimer;
-    private readonly HashSet<string> _expandedHistoryIds = new(StringComparer.Ordinal);
+    private readonly DispatcherTimer _telemetryTimer; // 1-second timer for RAM & CPU meters
+    private readonly HashSet<string> _expandedHistoryIds = new(StringComparer.Ordinal); // Remembers which job cards are currently unfolded
     private readonly List<SmoothScrollController> _smoothScrollers = [];
     private bool _logScrollerAttached;
 
     private RecordTarget _recordTarget = RecordTarget.None;
-    private readonly HashSet<int> _recordedVks = [];
+    private readonly HashSet<int> _recordedVks = []; // Keys pressed during an active macro recording
 
-    private CancellationTokenSource? _probeCts;
-    private TimeSpan _lastCpuTime;
-    private DateTime _lastSampleUtc;
-    private bool _suppressEvents;
-    private bool _allowRealClose;
+    private CancellationTokenSource? _probeCts; // Cancels an older engine scan if you click Refresh again
+    private TimeSpan _lastCpuTime;              // Previous CPU time sample used to calculate % usage
+    private DateTime _lastSampleUtc;            // Wall-clock time of the previous CPU sample
+    private bool _suppressEvents;               // Temporarily mutes UI events while SyncControls populates dropdowns/checkboxes
+    private bool _allowRealClose;               // False = clicking "X" hides to tray; True = actually close on Quit
 
+    // Events that notify App.xaml.cs when the user changes a setting or clicks Quit
     public event Action<PerformanceProfile>? ProfileChanged;
     public event Action<bool>? StartupToggled;
     public event Action? SettingsChanged;
@@ -153,13 +208,16 @@ public partial class ControlWindow : Window
         InitializeComponent();
         _settings = settings;
 
+        // Show e.g. "v1.0.0  •  PORTABLE" or "v1.0.0  •  INSTALLED" in the green top-right pill
         string modeTag = DiagnosticsService.IsPortableMode ? "PORTABLE" : "INSTALLED";
         VersionBadgeText.Text = $"v{DiagnosticsService.GetAppVersion()}  •  {modeTag}";
 
+        // Attach our smooth scrolling helper to the scrollable panels
         _smoothScrollers.Add(new SmoothScrollController(HistoryScrollViewer));
         _smoothScrollers.Add(new SmoothScrollController(SettingsView));
         _smoothScrollers.Add(new SmoothScrollController(EnginesScrollViewer));
 
+        // Update RAM/CPU telemetry every 1 second — ONLY while this window is visible!
         _telemetryTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         _telemetryTimer.Tick += (_, _) => SampleTelemetry();
 
@@ -174,6 +232,7 @@ public partial class ControlWindow : Window
             }
             else
             {
+                // Window hidden to tray -> stop recording and pause telemetry so idle CPU stays near 0%
                 CancelMacroRecording();
                 _telemetryTimer.Stop();
             }
@@ -185,6 +244,10 @@ public partial class ControlWindow : Window
         AppendLog("Clementine daemon active. Hold your configured drag hotkey in Explorer.");
     }
 
+    /// <summary>
+    /// A WPF ListBox builds its internal ScrollViewer lazily the first time it becomes visible.
+    /// Once the System tab loads, we find that hidden ScrollViewer and attach smooth scrolling to it.
+    /// </summary>
     private void AttachLogListSmoothScroll()
     {
         if (_logScrollerAttached) return;
@@ -196,6 +259,10 @@ public partial class ControlWindow : Window
         }
     }
 
+    /// <summary>
+    /// Searches downward through a WPF control's visual children to find the first child of type T
+    /// (for example, finding the ScrollViewer hidden inside a ListBox or TextBox).
+    /// </summary>
     private static T? FindVisualChild<T>(DependencyObject? parent) where T : DependencyObject
     {
         if (parent == null) return null;
@@ -210,6 +277,10 @@ public partial class ControlWindow : Window
         return null;
     }
 
+    /// <summary>
+    /// Places this window neatly in the middle of whichever monitor your mouse cursor is on
+    /// (accounting for taskbar space and 4K/high-DPI display zoom).
+    /// </summary>
     public void CenterOnActiveMonitor()
     {
         try
@@ -234,6 +305,10 @@ public partial class ControlWindow : Window
         catch { }
     }
 
+    /// <summary>
+    /// Pushes every saved preference from AppSettings into the visible dropdowns, checkboxes, and labels.
+    /// "_suppressEvents = true" stops those programmatic updates from triggering fake "user changed setting!" saves.
+    /// </summary>
     public void SyncControls(AppSettings settings, bool startWithWindows)
     {
         _suppressEvents = true;
@@ -283,6 +358,9 @@ public partial class ControlWindow : Window
 
     // =========================================================================
     // CUSTOM MACRO RECORDER (KEYBOARD + EXTRA MOUSE BUTTONS)
+    // Lets you bind any key, modifier combo, F13-F24, or Mouse 4 / Mouse 5.
+    // While recording, we pause KeyboardDragHook so testing a key won't accidentally
+    // trigger the radial wheel mid-recording.
     // =========================================================================
     private void OnRecordConvertClick(object sender, RoutedEventArgs e)
     {
@@ -300,7 +378,7 @@ public partial class ControlWindow : Window
     {
         _recordTarget = target;
         _recordedVks.Clear();
-        RecordingStateChanged?.Invoke(true);
+        RecordingStateChanged?.Invoke(true); // Pause global drag hook while listening
 
         UpdateRecordButtonsVisual();
         MacroRecorderHint.Text = "Press any key, modifier combo, F13–F24, or Mouse 4 / Mouse 5... (Esc to cancel)";
@@ -312,7 +390,7 @@ public partial class ControlWindow : Window
         if (_recordTarget == RecordTarget.None) return;
         _recordTarget = RecordTarget.None;
         _recordedVks.Clear();
-        RecordingStateChanged?.Invoke(false);
+        RecordingStateChanged?.Invoke(false); // Unpause global drag hook
 
         UpdateRecordButtonsVisual();
         CustomConvertDisplay.Text = AppSettings.FormatBinding(_settings.CustomConvertKeys);
@@ -325,6 +403,10 @@ public partial class ControlWindow : Window
             : new SolidColorBrush(Color.FromRgb(136, 148, 168));
     }
 
+    /// <summary>
+    /// Validates and saves the newly recorded key/mouse combo, rejecting duplicates
+    /// if the user tries to assign the exact same trigger to both Convert and Tools.
+    /// </summary>
     private void CommitRecordedMacro()
     {
         var normalized = AppSettings.NormalizeBinding(_recordedVks);
@@ -364,6 +446,7 @@ public partial class ControlWindow : Window
         StyleRecordButton(RecordToolsBtn, _recordTarget == RecordTarget.Tools);
     }
 
+    /// <summary>Turns the active Record button bright orange ("Listening...") while waiting for input.</summary>
     private static void StyleRecordButton(Button btn, bool isRecording)
     {
         btn.Content = isRecording ? "Listening..." : "Record";
@@ -379,11 +462,13 @@ public partial class ControlWindow : Window
         btn.FontWeight = isRecording ? FontWeights.Bold : FontWeights.Normal;
     }
 
+    /// <summary>Captures keyboard presses while recording a custom macro.</summary>
     private void OnWindowPreviewKeyDown(object sender, KeyEventArgs e)
     {
         if (_recordTarget == RecordTarget.None) return;
 
         e.Handled = true;
+        // When Alt is pressed, WPF hides the real key inside e.SystemKey instead of e.Key
         Key realKey = e.Key == Key.System ? e.SystemKey : e.Key;
         if (realKey == Key.Escape)
         {
@@ -397,13 +482,15 @@ public partial class ControlWindow : Window
         _recordedVks.Add(vk);
         UpdateLiveRecordingDisplay();
 
-        // Non-modifier keys commit immediately (preserving any modifiers currently held with them)
+        // Non-modifier keys (like F13 or 'Q') commit immediately (keeping any held Ctrl/Alt/Shift with them).
+        // Modifier-only combos (like Ctrl + Alt) wait until you release a key so you have time to press multiple modifiers!
         if (!AppSettings.IsModifierVk(vk))
         {
             CommitRecordedMacro();
         }
     }
 
+    /// <summary>Finishes saving a modifier-only combo (like "Ctrl + Shift") as soon as you lift your finger.</summary>
     private void OnWindowPreviewKeyUp(object sender, KeyEventArgs e)
     {
         if (_recordTarget == RecordTarget.None || _recordedVks.Count == 0) return;
@@ -417,6 +504,7 @@ public partial class ControlWindow : Window
         }
     }
 
+    /// <summary>Captures Mouse 4 / Mouse 5 side-button clicks while recording a custom macro.</summary>
     private void OnWindowPreviewMouseDown(object sender, MouseButtonEventArgs e)
     {
         if (_recordTarget == RecordTarget.None) return;
@@ -433,7 +521,7 @@ public partial class ControlWindow : Window
             return;
         }
 
-        // Ignore/reject Right & Middle clicks while recording; allow clicking Record button itself to toggle off
+        // Ignore/reject Right & Middle clicks while recording; allow Left-clicking the Record button itself to toggle off
         if (e.ChangedButton is MouseButton.Right or MouseButton.Middle)
         {
             e.Handled = true;
@@ -442,6 +530,7 @@ public partial class ControlWindow : Window
         }
     }
 
+    /// <summary>If you click away to another app mid-recording, safely cancel recording.</summary>
     private void OnWindowDeactivated(object? sender, EventArgs e)
     {
         CancelMacroRecording();
@@ -458,6 +547,8 @@ public partial class ControlWindow : Window
 
     // =========================================================================
     // RECENT JOBS CONSOLE
+    // Draws the stack of finished job cards, or a friendly "how to get started"
+    // hint box when history is empty.
     // =========================================================================
     public void RefreshHistory(IReadOnlyList<JobHistoryEntry> entries)
     {
@@ -512,12 +603,18 @@ public partial class ControlWindow : Window
         });
     }
 
+    /// <summary>
+    /// Builds one rich, expandable card for a finished job:
+    ///   - Top row:  Colored badge (CONVERT / TOOLS / ERROR), action title, timestamp, and Open/Reveal/Path buttons.
+    ///   - Drawer:   Hidden by default; clicking the card unfolds a scrollable, copyable diagnostic log box.
+    /// </summary>
     private UIElement BuildHistoryCard(JobHistoryEntry entry)
     {
         bool exists = JobHistoryStore.PathExists(entry.OutputPath);
         bool isExpanded = _expandedHistoryIds.Contains(entry.Id);
         string fullDetailsText = JobHistoryStore.GetDisplayDetails(entry);
 
+        // Red-tinted border for errors, dark slate border for successes
         var card = new Border
         {
             Background = new SolidColorBrush(Color.FromRgb(18, 22, 31)),
@@ -533,6 +630,7 @@ public partial class ControlWindow : Window
         var cardStack = new StackPanel();
         var headerRow = new DockPanel();
 
+        // Right-side quick action buttons (only shown if the output file or Batch folder still exists)
         if (exists && !string.IsNullOrWhiteSpace(entry.OutputPath))
         {
             string target = entry.OutputPath;
@@ -590,6 +688,7 @@ public partial class ControlWindow : Window
             headerRow.Children.Add(actions);
         }
 
+        // Left-side clickable area that toggles the collapsible details drawer open/closed
         var toggleArea = new DockPanel
         {
             Background = Brushes.Transparent,
@@ -597,6 +696,7 @@ public partial class ControlWindow : Window
             ToolTip = "Click to expand or collapse full job details"
         };
 
+        // Little arrow icon: ▾ when expanded, ▸ when collapsed
         var chevronText = new TextBlock
         {
             Text = isExpanded ? "\u25BE" : "\u25B8",
@@ -613,6 +713,7 @@ public partial class ControlWindow : Window
         var info = new StackPanel();
         var topRow = new StackPanel { Orientation = Orientation.Horizontal };
 
+        // Small colored badge: orange for CONVERT, teal for TOOLS, red for ERROR
         var modePill = new Border
         {
             Background = !entry.IsSuccess
@@ -686,6 +787,7 @@ public partial class ControlWindow : Window
         headerRow.Children.Add(toggleArea);
         cardStack.Children.Add(headerRow);
 
+        // Collapsible drawer holding the full selectable/copyable receipt or FFmpeg error output
         var detailsPanel = new Border
         {
             Visibility = isExpanded ? Visibility.Visible : Visibility.Collapsed,
@@ -746,6 +848,7 @@ public partial class ControlWindow : Window
 
         detailsLayout.Children.Add(detailsBar);
 
+        // Read-only TextBox (instead of TextBlock) so users can highlight and copy individual lines with their mouse!
         var detailsBox = new TextBox
         {
             Text = fullDetailsText,
@@ -769,6 +872,7 @@ public partial class ControlWindow : Window
         detailsPanel.Child = detailsLayout;
         cardStack.Children.Add(detailsPanel);
 
+        // Clicking anywhere on the card header toggles its details drawer open or shut
         toggleArea.MouseLeftButtonUp += (_, e) =>
         {
             bool nowExpanded = detailsPanel.Visibility != Visibility.Visible;
@@ -787,6 +891,9 @@ public partial class ControlWindow : Window
         return card;
     }
 
+    /// <summary>
+    /// Adds a timestamped line to the top of the Session Activity Log (keeping the newest 60 lines).
+    /// </summary>
     public void AppendLog(string message)
     {
         Dispatcher.Invoke(() =>
@@ -797,6 +904,10 @@ public partial class ControlWindow : Window
         });
     }
 
+    /// <summary>
+    /// Called ONLY by App.xaml.cs when the user clicks "Quit" — allows the window to actually close
+    /// and cleans up timers, engine probes, and smooth-scroll controllers.
+    /// </summary>
     public void ForceClose()
     {
         _allowRealClose = true;
@@ -809,6 +920,9 @@ public partial class ControlWindow : Window
         Close();
     }
 
+    // =========================================================================
+    // TAB SWITCHING & LIVE SYSTEM TELEMETRY
+    // =========================================================================
     private void SetActiveTab(ActiveTab tab)
     {
         if (tab != ActiveTab.Settings)
@@ -822,12 +936,14 @@ public partial class ControlWindow : Window
         StyleTab(TabSettingsBtn, tab == ActiveTab.Settings);
         StyleTab(TabSystemBtn, tab == ActiveTab.System);
 
+        // Attach smooth scrolling to the Activity Log once the System tab finishes rendering its first frame
         if (tab == ActiveTab.System && !_logScrollerAttached)
         {
             Dispatcher.BeginInvoke(DispatcherPriority.Loaded, AttachLogListSmoothScroll);
         }
     }
 
+    /// <summary>Highlights the active tab button in solid Clementine orange.</summary>
     private static void StyleTab(Button btn, bool active)
     {
         btn.Background = active
@@ -846,6 +962,7 @@ public partial class ControlWindow : Window
     private void OnTabSettingsClick(object sender, RoutedEventArgs e) => SetActiveTab(ActiveTab.Settings);
     private void OnTabSystemClick(object sender, RoutedEventArgs e) => SetActiveTab(ActiveTab.System);
 
+    /// <summary>Resets our CPU stopwatch baseline right when the window opens so the first reading isn't skewed.</summary>
     private void ResetCpuBaseline()
     {
         using var proc = Process.GetCurrentProcess();
@@ -853,6 +970,10 @@ public partial class ControlWindow : Window
         _lastSampleUtc = DateTime.UtcNow;
     }
 
+    /// <summary>
+    /// Reads Clementine's current RAM usage (Working Set &amp; Private RAM in MB) and calculates
+    /// CPU % by comparing how much CPU time Clementine used since 1 second ago across all CPU cores.
+    /// </summary>
     private void SampleTelemetry()
     {
         using var proc = Process.GetCurrentProcess();
@@ -873,6 +994,10 @@ public partial class ControlWindow : Window
         CpuText.Text = $"{cpuPct:F1}%";
     }
 
+    /// <summary>
+    /// Asks EngineLocator to check every bundled CLI tool (FFmpeg, ImageMagick, QPDF, etc.)
+    /// and prints an aligned [OK] / [PATH] / [MISS] status table.
+    /// </summary>
     private async Task RefreshEngineStatusAsync()
     {
         _probeCts?.Cancel();
@@ -896,6 +1021,10 @@ public partial class ControlWindow : Window
         }
         catch (OperationCanceledException) { }
     }
+
+    // =========================================================================
+    // BUTTON & SETTING EVENT HANDLERS
+    // =========================================================================
 
     private async void OnCopyDiagnosticsClick(object sender, RoutedEventArgs e)
     {
@@ -962,6 +1091,7 @@ public partial class ControlWindow : Window
     {
         if (_suppressEvents) return;
         bool custom = OutputCustomDirRadio.IsChecked == true;
+        // If switching to Custom Folder for the first time, prompt them to pick a folder right away
         if (custom && string.IsNullOrWhiteSpace(_settings.CustomOutputFolder))
         {
             if (!PromptForCustomFolder())
@@ -983,6 +1113,7 @@ public partial class ControlWindow : Window
         }
     }
 
+    /// <summary>Opens the standard Windows folder picker so the user can choose a custom export directory.</summary>
     private bool PromptForCustomFolder()
     {
         using var dlg = new Forms.FolderBrowserDialog
@@ -1046,6 +1177,10 @@ public partial class ControlWindow : Window
 
     private void OnQuitClick(object sender, RoutedEventArgs e) => QuitRequested?.Invoke();
 
+    /// <summary>
+    /// Intercepts the top-right "X" button: instead of closing Clementine completely,
+    /// cancels the close event and hides the window quietly to the System Tray!
+    /// </summary>
     private void OnWindowClosing(object? sender, CancelEventArgs e)
     {
         if (!_allowRealClose)

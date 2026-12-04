@@ -1,3 +1,40 @@
+<!--
+===============================================================================
+Clementine — Radial drag-and-drop media converter and creative studio
+Copyright (c) 2026 CARBERITE LLC
+Licensed under the GNU General Public License v3.0 (GPL-3.0-only). See LICENSE.
+
+WHAT THIS FILE DOES:
+PdfMergeEditorWindow.xaml is a 3-in-1 visual PDF & Image Page Organizer.
+
+It has THREE different modes/layouts depending on what slice you chose from the
+radial slice-wheel:
+
+  1. Merge PDF:
+	   Combines pages from multiple PDFs into one tidy file.
+  2. Build PDF:
+	   Arranges multiple photos into a multi-page PDF.
+  3. Split/Organize:
+	   Lets you drop orange scissor cut-lines between pages of
+	   a single PDF to slice it into separate PDF parts.
+
+Layout top-to-bottom:
+
+  Row 0:
+	Header title + right-side live status badge ("Rendering previews..." -> "Ready").
+  Row 1:
+	Big crisp preview of whichever page you clicked, plus quick toolbar buttons:
+	
+	         - Split After Page   - Split All
+	  - Clear Splits   - Omit Page   - Move Left/Right
+
+  Row 2:
+	Horizontal scrolling filmstrip tray of every page card (with drag-to-swap,
+    drag-to-insert curtain animations, and type-a-number jump boxes!).
+  Row 3:
+	Footer page/part counter + Cancel & Export/Merge buttons.
+===============================================================================
+-->
 <Window x:Class="Clementine.PdfMergeEditorWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
@@ -17,7 +54,7 @@
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
-        <!-- Header -->
+        <!-- ROW 0: Header & Live Rendering Status Badge -->
         <DockPanel Grid.Row="0" Margin="0,0,0,8">
             <TextBlock x:Name="StatusBadge"
                        DockPanel.Dock="Right"
@@ -34,7 +71,7 @@
             </StackPanel>
         </DockPanel>
 
-        <!-- Large Selected Page Preview (fills all remaining space) -->
+        <!-- ROW 1: Large Selected Page Preview & Quick Page Action Buttons -->
         <Border Grid.Row="1" Background="#161A23" BorderBrush="#282F3E" BorderThickness="1" CornerRadius="8" Padding="10" Margin="0,0,0,8">
             <Grid>
                 <Grid.RowDefinitions>
@@ -43,6 +80,7 @@
                     <RowDefinition Height="Auto"/>
                 </Grid.RowDefinitions>
 
+                <!-- Big zoom-to-fit preview of the currently selected page -->
                 <Image x:Name="LargePreviewImage"
                        Grid.Row="0"
                        Stretch="Uniform"
@@ -50,6 +88,7 @@
                        VerticalAlignment="Center"
                        Margin="0,0,0,6"/>
 
+                <!-- Displays e.g. "Position 2/8  |  report.pdf (Page 2)" -->
                 <TextBlock x:Name="PreviewMetaText"
                            Grid.Row="1"
                            TextWrapping="Wrap"
@@ -58,9 +97,11 @@
                            FontSize="11.5"
                            Foreground="#B8C0CC"/>
 
+                <!-- Quick controls (the 3 orange/split buttons stay hidden unless opened in Split/Organize mode) -->
                 <WrapPanel Grid.Row="2"
                            Orientation="Horizontal"
                            HorizontalAlignment="Right">
+                    <!-- &#x2702; is a scissors symbol, &#x25C0; and &#x25B6; are left/right triangles -->
                     <Button x:Name="SplitHereBtn" Content="&#x2702; Split After Page" Visibility="Collapsed"
                             Padding="8,4" Margin="0,2,6,0"
                             Background="#2D2418" Foreground="#FF8A2B" BorderBrush="#6B4A1E"
@@ -83,7 +124,13 @@
             </Grid>
         </Border>
 
-        <!-- Horizontal Page Tray with Real-Time Shifting + Insertion Lines -->
+        <!--
+        ROW 2: Horizontal Scrolling Page Tray
+        Uses the same 3-layer trick as Collage Studio:
+          1. TrayCanvas:        The animated page thumbnail cards
+          2. TrayOverlayCanvas: Divider lines, orange Split cut markers, & SWAP highlight rings
+          3. TrayGhostCanvas:   The floating dragged page card following your cursor
+        -->
         <Border Grid.Row="2" Background="#13161E" BorderBrush="#282F3E" BorderThickness="1" CornerRadius="8" Padding="6">
             <ScrollViewer x:Name="TrayScroll" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
                 <Grid x:Name="TrayHost"
@@ -98,7 +145,7 @@
             </ScrollViewer>
         </Border>
 
-        <!-- Footer -->
+        <!-- ROW 3: Footer Summary & Cancel / Merge-Export Buttons -->
         <DockPanel Grid.Row="3" Margin="0,10,0,0">
             <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" HorizontalAlignment="Right">
                 <Button Content="Cancel" Padding="12,5" Margin="0,0,8,0" Background="#1C212C" Foreground="#E8ECF2" BorderBrush="#2D3445" Click="OnCancelClick"/>
