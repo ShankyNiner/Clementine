@@ -1,3 +1,4 @@
+<img width="1280" height="640" alt="clementine-social-preview" src="https://github.com/user-attachments/assets/cced38c9-6591-416d-a111-42c31e848b23" />
 <!-- Clementine — Radial drag-and-drop media converter and creative studio
 Copyright (c) 2026 CARBERITE LLC
 Licensed under the GNU General Public License v3.0 (GPL-3.0-only). See LICENSE.-->
